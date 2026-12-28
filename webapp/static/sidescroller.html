@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Side Scroller Demo</title>
+    <link rel="stylesheet" href="/static/style.css?v=2" />
+    <style>
+      .game-shell {
+        margin-top: 12px;
+        display: grid;
+        gap: 12px;
+      }
+
+      .game-card {
+        padding: 12px;
+      }
+
+      .game-wrap {
+        display: grid;
+        place-items: center;
+        padding: 12px;
+        border: 1px solid var(--border);
+        border-radius: 14px;
+        background: rgba(0, 0, 0, 0.12);
+        overflow: hidden;
+      }
+
+      canvas#game {
+        image-rendering: pixelated;
+        image-rendering: crisp-edges;
+        background: rgba(0, 0, 0, 0.25);
+        border-radius: 12px;
+      }
+
+      canvas#portrait {
+        image-rendering: auto;
+        background: rgba(0, 0, 0, 0.25);
+        border-radius: 12px;
+      }
+
+      .help {
+        color: var(--muted);
+        font-size: 14px;
+        line-height: 1.5;
+      }
+
+      .help kbd {
+        display: inline-block;
+        border: 1px solid rgba(231, 236, 255, 0.16);
+        background: rgba(255, 255, 255, 0.04);
+        border-radius: 8px;
+        padding: 2px 8px;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono",
+          "Courier New", monospace;
+        color: var(--text);
+        font-size: 13px;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="container">
+      <header class="topbar">
+        <div class="topbar-left">
+          <div class="topbar-title">
+            <h1>Side Scroller Demo</h1>
+            <span class="badge">640×360 @ 60fps (target) · pixel scale 2</span>
+          </div>
+          <div class="sub">No-Spine, frame-based demo (placeholder art)</div>
+        </div>
+        <div class="topbar-right actions">
+          <button class="btn" type="button" onclick="window.location.href='/'">Back</button>
+        </div>
+      </header>
+
+      <section class="game-shell">
+        <section class="card game-card">
+          <div class="row">
+            <div class="meta">
+              First input will unlock audio. Toggle debug with <span class="mono">F1</span>.
+            </div>
+            <div class="meta mono" id="hud">Loading...</div>
+          </div>
+          <div class="game-wrap" id="game-wrap">
+            <canvas id="game" width="640" height="360"></canvas>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="panel-title">Controls (Demo)</div>
+          <div class="help">
+            <div><kbd>A</kbd>/<kbd>D</kbd> walk · <kbd>Shift</kbd> run</div>
+            <div><kbd>X</kbd> ground dash · <kbd>C</kbd> air dash</div>
+            <div><kbd>Space</kbd> jump (tap=small, hold=big) · double jump</div>
+            <div><kbd>W</kbd>/<kbd>S</kbd> climb near ladder</div>
+            <div><kbd>J</kbd> attack combo (hitstop + shake + flash + sfx)</div>
+            <div><kbd>K</kbd> hold block · <kbd>L</kbd> roll</div>
+            <div><kbd>H</kbd> knockdown · <kbd>Shift</kbd>+<kbd>H</kbd> light hit</div>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="panel-title">Character Portrait (Placeholder)</div>
+          <div class="help">Procedural 2D portrait to preview face/body details before real art.</div>
+          <div class="game-wrap" style="margin-top: 10px">
+            <canvas id="portrait" width="320" height="420"></canvas>
+          </div>
+        </section>
+      </section>
+    </main>
+
+    <script src="/static/sidescroller.js?v=12"></script>
+  </body>
+</html>

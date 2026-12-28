@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Game Hub</title>
+    <link rel="stylesheet" href="/static/style.css?v=2" />
+  </head>
+  <body>
+    <main class="container">
+      <header class="header">
+        <h1>Game Hub</h1>
+        <div class="sub">Choose a game</div>
+      </header>
+
+      <section class="grid">
+        <section class="card">
+          <h2>Bullet &amp; Dodge</h2>
+          <div class="sub">Python backend + web UI</div>
+          <div class="actions">
+            <button
+              class="btn btn-primary"
+              type="button"
+              onclick="window.location.href='/bullet/'"
+            >
+              Play
+            </button>
+          </div>
+        </section>
+
+        <section class="card">
+          <h2>Kana Typing</h2>
+          <div class="sub">Japanese kana typing game</div>
+          <div class="actions">
+            <button
+              class="btn btn-primary"
+              type="button"
+              onclick="window.location.href='/kana/'"
+            >
+              Play
+            </button>
+          </div>
+        </section>
+
+        <section class="card">
+          <h2>Side Scroller Demo</h2>
+          <div class="sub">640×360 · pixel scale 2 · hitstop/shake/flash</div>
+          <div class="actions">
+            <button
+              class="btn btn-primary"
+              type="button"
+              onclick="window.location.href='/sidescroller/'"
+            >
+              Play
+            </button>
+          </div>
+        </section>
+
+        <section class="card">
+          <h2>Top-down Tactical Shooter</h2>
+          <div class="sub">Top-down · pixel scale 3 · vision + 360° hearing · cover</div>
+          <div class="actions">
+            <button
+              class="btn btn-primary"
+              type="button"
+              onclick="window.location.href='/topdown/'"
+            >
+              Play
+            </button>
+          </div>
+        </section>
+      </section>
+    </main>
+  </body>
+</html>

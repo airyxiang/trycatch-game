@@ -1,0 +1,281 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Top-down Tactical Shooter</title>
+    <link rel="stylesheet" href="/static/style.css?v=2" />
+    <style>
+      .container {
+        max-width: 1760px;
+      }
+
+      .game-shell {
+        margin-top: 12px;
+        display: grid;
+        gap: 12px;
+      }
+
+      .layout {
+        display: grid;
+        grid-template-columns: 1fr 320px;
+        gap: 12px;
+        align-items: start;
+      }
+
+      .game-card {
+        padding: 12px;
+      }
+
+      .game-wrap {
+        display: grid;
+        place-items: center;
+        padding: 12px;
+        border: 1px solid var(--border);
+        border-radius: 14px;
+        background: rgba(0, 0, 0, 0.12);
+        overflow: hidden;
+      }
+
+      canvas#game {
+        image-rendering: pixelated;
+        image-rendering: crisp-edges;
+        background: rgba(0, 0, 0, 0.25);
+        border-radius: 12px;
+      }
+
+      canvas#game.cursor-hidden {
+        cursor: none;
+      }
+
+      canvas#minimap {
+        image-rendering: pixelated;
+        image-rendering: crisp-edges;
+        background: rgba(0, 0, 0, 0.25);
+        border-radius: 12px;
+        width: 100%;
+        height: auto;
+      }
+
+      canvas#status-ui {
+        image-rendering: pixelated;
+        image-rendering: crisp-edges;
+        background: rgba(0, 0, 0, 0.18);
+        border-radius: 12px;
+        width: 100%;
+        height: auto;
+      }
+
+      .panel {
+        display: grid;
+        gap: 10px;
+      }
+
+      .status {
+        display: grid;
+        gap: 8px;
+        font-size: 14px;
+        line-height: 1.4;
+        color: var(--text);
+      }
+
+      .status .muted {
+        color: var(--muted);
+      }
+
+      .help {
+        color: var(--muted);
+        font-size: 14px;
+        line-height: 1.5;
+      }
+
+      .help kbd {
+        display: inline-block;
+        border: 1px solid rgba(231, 236, 255, 0.16);
+        background: rgba(255, 255, 255, 0.04);
+        border-radius: 8px;
+        padding: 2px 8px;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono",
+          "Courier New", monospace;
+        color: var(--text);
+        font-size: 13px;
+      }
+      .preview { --port-ratio: 1.333333; --play-height: max(260px, calc(100dvh - 108px)); }
+      .preview .container { margin-top: 14px; max-width: calc(var(--play-height) * var(--port-ratio) + 344px); }
+      .preview .topbar { align-items: center; }
+      .preview .topbar h1 { font-size: 20px; }
+      .preview .sub { font-size: 12px; }
+      .preview .actions { margin: 0; }
+      .preview .layout { grid-template-columns: minmax(0, 1fr) 300px; }
+      .preview .game-card { padding: 0; min-width: 0; }
+      .preview .game-wrap { padding: 0; border: 0; position: relative; }
+      #port-map { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain;
+        background: #091321; pointer-events: none; }
+      #port-debug button:disabled { opacity: .42; cursor: default; }
+      #port-debug #port-roadLayout { width: 105px; justify-self: end; }
+      #port-portrait { position: absolute; inset: 0; width: 100%; height: 100%; cursor: grab;
+        background: radial-gradient(ellipse, #3b5059, #1d303c 58%, #101c29); touch-action: none; }
+      #port-portrait:active { cursor: grabbing; }
+      #port-debug .portrait-row { display: flex; gap: 10px; align-items: center; margin-bottom: 12px; }
+      #port-debug .portrait-row select { flex: 1; width: auto; }
+      #port-debug .portrait-row button { margin: 0; flex: 1; }
+      #port-debug .portrait-row output { margin-left: auto; color: #91efd1; }
+      #port-debug .portrait-hint { color: #9bb8ca; font-size: 12px; margin: 8px 0 15px; }
+      #port-coordinates { text-align:center; font: bold 13px monospace; color:#91ecd5; white-space:pre; margin-top:8px; }
+      .preview .panel { grid-template-rows:auto 1fr; }
+      .preview .panel .card { padding:10px; min-height:0; }
+      .preview .panel .card + .card { display:flex; flex-direction:column; }
+      .preview .status { display:flex; flex-direction:column; min-height:0; }
+      .preview #status-ui { flex:none; }
+      .preview #status-lines { color:#9adaca; font: bold 12px monospace; letter-spacing:2px; }
+      .preview #objective-lines { overflow:auto; min-height:94px; font: 13px/1.55 sans-serif; white-space:pre-wrap; color:#d6dfec; scrollbar-width:thin; }
+      .preview #objective-lines div { border-top:1px solid #ffffff17; padding:6px 2px; }
+      .preview #objective-lines strong { display:block; font: bold 12px/1.7 monospace; }
+      .preview .panel { height:var(--play-height); max-height: var(--play-height); overflow: auto; }
+      .preview [hidden] { display: none !important; }
+      .preview #minimap { max-width: min(100%, 27vh); display: block; margin: auto; }
+      .preview #port-size { font: 12px monospace; color: #92edcf; }
+      #debug-toggle[aria-expanded=true] { background: #213c54; color: #91efd1; }
+      #port-debug { height: var(--play-height); display: flex; flex-direction: column; padding: 0; overflow: hidden;
+        font-size: 13px; color-scheme: dark; accent-color: #72dbbe; }
+      .debug-title, .debug-foot { padding: 13px 15px; background: #111e36; }
+      .debug-title { display: flex; align-items: center; justify-content: space-between; font-weight: 650; font-size: 16px; }
+      .debug-title span { color: #ffcf83; font-size: 12px; }
+      .debug-scroll { overflow-y: auto; flex: 1; }
+      #port-debug details { border-top: 1px solid var(--border); padding: 0 15px; }
+      #port-debug summary { font-weight: 600; padding: 13px 0; cursor: pointer; }
+      #port-debug details[open] summary { color: #91efd1; }
+      .debug-row { display: grid; grid-template-columns: 1fr 76px; align-items: center; margin-bottom: 12px; gap: 5px; }
+      #port-debug input, #port-debug select { margin: 0; min-width: 0; }
+      #port-debug #port-operatorStyle { width: 112px; justify-self: end; }
+      #port-debug input[type=range] { grid-column: 1 / -1; width: 100%; height: 14px; cursor: pointer; }
+      #port-debug input[type=checkbox] { justify-self: end; width: 16px; height: 16px; }
+      #port-debug input[type=number], #port-debug select { background: #091328; border: 1px solid #364564;
+        border-radius: 6px; padding: 4px; font: 13px monospace; color: #e7ecff; text-align: right; }
+      #port-debug input:disabled { opacity: .4; }
+      #port-debug button { background: #203151; border: 1px solid var(--border); border-radius: 7px;
+        padding: 7px 10px; color: #e3edff; cursor: pointer; }
+      #port-debug button:hover { border-color: #72dbbe; }
+      #port-debug details button { margin-bottom: 14px; color: #adc0e0; background: transparent; }
+      .debug-foot { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; border-top: 1px solid var(--border); }
+      #port-debug [data-save] { background: #80e1c2; color: #092729; font-weight: 650; }
+      .debug-foot output { grid-column: 1 / -1; font-size: 12px; color: var(--muted); }
+      .preview .game-wrap { grid-template-columns: minmax(0, 1fr); }
+      .preview #game { width: 100%; height: auto; image-rendering: auto; }
+      @media (max-width: 800px), (max-height: 540px) {
+        .preview .layout { grid-template-columns: minmax(0, 1fr); }
+        .preview .topbar { flex-wrap: wrap; gap: 6px; }
+        .preview .sub, .preview .badge { display: none; }
+        .preview .game-card { width: min(100%, calc(var(--play-height) * var(--port-ratio))); justify-self: center; }
+        .preview #port-debug { height: 60vh; }
+      }
+    </style>
+  </head>
+  <body>
+    <main class="container">
+      <header class="topbar">
+        <div class="topbar-left">
+          <div class="topbar-title">
+            <h1>Top-down Tactical Shooter</h1>
+            <span class="badge">480×270 → scale 3 · top-down · stealth + sound</span>
+          </div>
+          <div class="sub">
+            Mouse aims · enemies have vision + 360° hearing · cover blocks bullets and line of sight
+          </div>
+        </div>
+        <div class="topbar-right actions">
+          <button class="btn" type="button" onclick="window.location.href='/'">Back</button>
+        </div>
+      </header>
+
+      <section class="game-shell">
+        <section class="layout">
+          <section class="card game-card">
+            <div class="game-wrap" id="game-wrap">
+              <canvas id="game" width="1440" height="810"></canvas>
+            </div>
+          </section>
+
+          <section class="panel">
+            <section class="card">
+              <div class="panel-title">Minimap</div>
+              <canvas id="minimap" width="280" height="280"></canvas>
+              <div class="help muted">RTS-style fog: unexplored=black · explored=dim · visible=clear</div>
+            </section>
+
+            <section class="card">
+              <div class="panel-title">Status</div>
+              <div class="status">
+                <canvas id="status-ui" width="280" height="120"></canvas>
+                <label class="help muted" style="display: flex; gap: 8px; align-items: center">
+                  <input id="opt-player-noise" type="checkbox" checked />
+                  玩家发声使用同心圆提示
+                </label>
+                <div id="status-lines" class="mono">Loading...</div>
+                <div id="objective-lines" class="mono muted"></div>
+              </div>
+            </section>
+          </section>
+        </section>
+
+        <section class="card">
+          <div class="panel-title">Controls (Default)</div>
+          <div id="controls" class="help">
+            <div><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> move · mouse aims</div>
+            <div><kbd>LMB</kbd> shoot · <kbd>RMB</kbd> aim (slower move, tighter spread)</div>
+            <div><kbd>R</kbd> reload · <kbd>F</kbd> block (hold)</div>
+            <div><kbd>Shift</kbd> sprint (uses stamina) · <kbd>Space</kbd> roll</div>
+            <div><kbd>C</kbd> 切换潜行 · <kbd>V</kbd> 背后刺杀 / 正面踹击</div>
+            <div><kbd>Q</kbd> 强制踹击（15 体力，冷却 2 秒）</div>
+            <div><kbd>E</kbd> interact with safe (hold 5s) / special toss (when no safe nearby)</div>
+          </div>
+        </section>
+      </section>
+    </main>
+
+    <script>
+      const preview = location.pathname.replace(/\/$/, "") === "/topdown-v2";
+      const choice = new URLSearchParams(location.search).get("map");
+      const selecting = preview && !["port", "villa"].includes(choice);
+      if (preview) {
+        window.operationMap = choice;
+        if (selecting) document.querySelector("main").hidden = true;
+        else {
+          document.querySelector("h1").textContent = choice === "villa" ? "02　山区别墅" : "01　工业港口";
+          document.querySelector(".topbar-right").insertAdjacentHTML("afterbegin",
+            '<a class="btn" href="/topdown-v2">选择地图</a>');
+        }
+        document.querySelector("#minimap + .help").outerHTML = '<div id="port-coordinates"></div>';
+        document.querySelector("#opt-player-noise").parentElement.remove();
+        document.querySelector(".panel .panel-title").textContent = "战术地图";
+        document.querySelector(".panel .card + .card .panel-title").textContent = "作战状态";
+        document.querySelector("#status-lines").textContent = "无线电通讯  /  RADIO";
+        document.querySelector("#objective-lines").setAttribute("role", "log");
+        document.querySelector("#controls > div:last-child").innerHTML =
+          "<kbd>E</kbd> 呼叫直升机 / 拾取文件 / 按提示持续交互 · 门禁卡靠近自动拾取 · 击倒金星军官获取情报";
+        document.querySelector("#controls > div:nth-child(2)").innerHTML =
+          "<kbd>LMB</kbd> 射击 · <kbd>RMB</kbd> <span id='aim-mode-help'>单击瞄准，再次单击取消</span>，双线收束后最精准 · 靠近配件自动安装，当局有效，握把仅用于冲锋枪";
+        document.querySelector("#controls").insertAdjacentHTML("afterbegin",
+          "<div><kbd>1</kbd> SMG · 按住连发（橙色补给）　<kbd>2</kbd> 手枪 · 单击（蓝色补给）　绿色补血，靠近自动拾取</div><div><kbd>3</kbd> 手榴弹 · <kbd>4</kbd> 烟雾弹 · 按住预览，松开投掷 · <kbd>5</kbd> 使用医疗包</div><div><kbd>E</kbd> 开补给箱 / 扫描情报终端 · 射击红色油桶可引爆</div><div>橙色双箭头 · 突击兵　蓝盾 · 重装兵　紫色准星 · 狙击兵，瞄准线亮起时注意躲避</div>");
+        document.querySelector(".topbar-right").insertAdjacentHTML("afterbegin",
+          '<span id="port-size"></span><button class="btn" id="debug-toggle" type="button" aria-expanded="false" aria-controls="port-debug">调试参数  F2</button>');
+        document.title += " · V2";
+        document.body.classList.add("preview");
+        document.querySelector(".badge").textContent = "V2 · PixiJS · WebGL";
+      }
+      if (preview && choice === "villa") {
+        document.querySelector(".sub").textContent = "潜入庄园 · WASD 移动 · Shift 奔跑 · F2 全地图预览";
+        document.querySelectorAll("#controls > div:nth-child(3), #controls > div:nth-child(4)").forEach(row => row.remove());
+        document.querySelector("#controls > div:last-child").remove();
+      }
+      const scripts = preview ? ["vendor/pixi-7.4.3.min.js", "topdown-debug.js?v=46", "topdown-summit.js?v=2", "topdown-villa.js?v=2", "topdown-effects.js?v=1", "topdown-steps.js?v=3", "topdown-ambience.js?v=2", "topdown-voices.js?v=3", "topdown-hearing.js?v=3", "topdown-alert.js?v=4", "topdown-harbor.js?v=1", "topdown-sites.js?v=1", "topdown-districts.js?v=7", "topdown-patrol.js?v=2", "topdown-weather.js?v=3", "topdown-landscape.js?v=2", "topdown-v2.js?v=32", "topdown-tactics.js?v=6", "topdown-missions.js?v=1", "topdown-field.js?v=4", "topdown-airdrop.js?v=2", "topdown-props.js?v=4", "topdown-weapons.js?v=7", "topdown-extraction.js?v=9", "topdown-operator.js?v=12", "topdown-portrait.js?v=2", "topdown-soldier.js?v=8", "topdown-squad.js?v=1", "topdown-cover.js?v=3", "topdown-survival.js?v=1", "topdown-combat.js?v=6"] : [];
+      if (preview && choice === "villa") scripts.push("topdown-guards.js?v=1", "topdown-vip.js?v=1");
+      for (const file of [...scripts, selecting ? "topdown-select.js?v=2" : preview ? "topdown.js?v=66" : "topdown.js?v=12"]) {
+        const script = document.createElement("script");
+        script.async = false;
+        script.src = "/static/" + file;
+        document.body.appendChild(script);
+      }
+    </script>
+  </body>
+</html>

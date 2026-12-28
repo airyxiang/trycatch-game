@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Bullet & Dodge</title>
+    <link rel="stylesheet" href="/static/style.css?v=2" />
+  </head>
+  <body>
+    <main class="container">
+      <header class="card topbar">
+        <div class="topbar-left">
+          <div class="topbar-title">
+            <h1>Bullet &amp; Dodge</h1>
+            <span class="badge">local</span>
+          </div>
+          <div class="topbar-meta">
+            <div id="gameMeta" class="meta"></div>
+            <div id="phaseMeta" class="meta"></div>
+            <div class="meta">room=—</div>
+          </div>
+          <div id="message" class="message"></div>
+        </div>
+        <div class="topbar-right">
+          <button id="btnNew" class="btn btn-primary" type="button">
+            Start / New Game
+          </button>
+        </div>
+      </header>
+
+      <section class="card arena" aria-live="polite">
+        <section class="side-panel">
+          <div class="panel-title">You</div>
+          <div class="side-row">
+            <div class="side-label">HP</div>
+            <div id="youHp" class="mono side-value"></div>
+          </div>
+          <div class="side-row">
+            <div class="side-label">Dodges</div>
+            <div class="side-value">
+              <span id="youDodges" class="mono"></span>
+              <span id="youDodgesPips" class="pips" aria-hidden="true"></span>
+            </div>
+          </div>
+          <div class="side-row">
+            <div class="side-label">Live</div>
+            <div class="side-value">
+              <span id="youLive" class="mono"></span>
+              <span id="youLivePips" class="pips pips-live" aria-hidden="true"></span>
+            </div>
+          </div>
+          <div class="side-row">
+            <div class="side-label">Blank</div>
+            <div class="side-value">
+              <span id="youBlank" class="mono"></span>
+              <span id="youBlankPips" class="pips pips-blank" aria-hidden="true"></span>
+            </div>
+          </div>
+          <div class="side-row">
+            <div class="side-label">Last</div>
+            <div id="youLast" class="mono side-value"></div>
+          </div>
+        </section>
+
+        <section class="stage-card">
+          <div id="stage" class="stage">
+            <div id="stageYou" class="fighter left">
+              <div id="stageYouName" class="fighter-name"></div>
+              <div class="hp" role="meter" aria-label="Your HP">
+                <div id="stageYouHp" class="hp-fill"></div>
+              </div>
+              <div id="stageYouStats" class="fighter-stats"></div>
+            </div>
+            <div id="stageFx" class="fx" aria-hidden="true"></div>
+            <div id="stageProjectile" class="projectile" aria-hidden="true"></div>
+            <div id="stageOpp" class="fighter right">
+              <div id="stageOppName" class="fighter-name"></div>
+              <div class="hp" role="meter" aria-label="Opponent HP">
+                <div id="stageOppHp" class="hp-fill"></div>
+              </div>
+              <div id="stageOppStats" class="fighter-stats"></div>
+            </div>
+          </div>
+        </section>
+
+        <section class="side-panel">
+          <div class="panel-title">Opponent</div>
+          <div class="side-row">
+            <div class="side-label">HP</div>
+            <div id="oppHp" class="mono side-value"></div>
+          </div>
+          <div class="side-row">
+            <div class="side-label">Dodges</div>
+            <div id="oppDodges" class="mono side-value"></div>
+          </div>
+          <div class="side-row">
+            <div class="side-label">Ammo</div>
+            <div id="oppAmmo" class="mono side-value"></div>
+          </div>
+        </section>
+      </section>
+
+      <section class="bottom-grid">
+        <section class="card">
+          <h2>Log</h2>
+          <pre id="events" class="mono events"></pre>
+        </section>
+
+        <section class="card">
+          <h2>Actions</h2>
+          <div id="actions" class="actions"></div>
+          <div id="error" class="error"></div>
+        </section>
+      </section>
+    </main>
+
+    <script src="/static/app.js?v=2"></script>
+  </body>
+</html>
