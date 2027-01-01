@@ -1,119 +1,109 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Bullet & Dodge</title>
-    <link rel="stylesheet" href="/static/style.css?v=2" />
+    <meta name="theme-color" content="#0b111b" />
+    <title>荒野对决 · Bullet & Dodge</title>
+    <link rel="stylesheet" href="/static/duel.css?v=1" />
   </head>
   <body>
-    <main class="container">
-      <header class="card topbar">
-        <div class="topbar-left">
-          <div class="topbar-title">
-            <h1>Bullet &amp; Dodge</h1>
-            <span class="badge">local</span>
-          </div>
-          <div class="topbar-meta">
-            <div id="gameMeta" class="meta"></div>
-            <div id="phaseMeta" class="meta"></div>
-            <div class="meta">room=—</div>
-          </div>
-          <div id="message" class="message"></div>
+    <svg class="icon-library" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+      <defs>
+        <symbol id="i-bullet" viewBox="0 0 32 32"><path d="M12 24V12c0-5 4-9 4-9s4 4 4 9v12M10 24h12v5H10zM12 19h8M12 13h8"/></symbol>
+        <symbol id="i-heart" viewBox="0 0 32 32"><path d="M16 27S4 20 4 11a7 7 0 0 1 12-4 7 7 0 0 1 12 4c0 9-12 16-12 16Z"/></symbol>
+        <symbol id="i-shield" viewBox="0 0 32 32"><path d="m16 3 11 5v8c0 7-11 13-11 13S5 23 5 16V8Z"/><path d="m11 16 3 3 7-8"/></symbol>
+        <symbol id="i-hidden" viewBox="0 0 32 32"><path d="M8 3h16v26H8z"/><path d="M13 11a3 3 0 1 1 5 2c-2 1-2 2-2 4M16 21v1"/></symbol>
+        <symbol id="i-target" viewBox="0 0 32 32"><circle cx="16" cy="16" r="10"/><circle cx="16" cy="16" r="2"/><path d="M16 1v8m0 14v8M1 16h8m14 0h8"/></symbol>
+        <symbol id="i-log" viewBox="0 0 32 32"><path d="M8 5h18v24H8zM5 10h6M5 17h6m-6 7h6m4-14h7m-7 6h7m-7 6h5"/></symbol>
+        <symbol id="i-settings" viewBox="0 0 32 32"><path d="m13 4 1-2h4l1 2 3 2 3-1 3 5-2 2v7l2 2-3 5-3-1-3 2-1 3h-4l-1-3-3-2-3 1-3-5 2-2v-7l-2-2 3-5 3 1Z"/><circle cx="16" cy="16" r="5"/></symbol>
+        <symbol id="i-arrow" viewBox="0 0 32 32"><path d="M5 16h22m-8-8 8 8-8 8"/></symbol>
+      </defs>
+    </svg>
+
+    <main id="game" class="duel-shell" aria-busy="true">
+      <header class="opponent-row">
+        <div class="location">
+          <span class="eyebrow">THE LAST LIGHT</span>
+          <span class="location-name">落日镇 <span>·</span> 决斗时刻</span>
+          <button id="btnNew" class="text-button" type="button" disabled>重新对决 <span aria-hidden="true">↗</span></button>
         </div>
-        <div class="topbar-right">
-          <button id="btnNew" class="btn btn-primary" type="button">
-            Start / New Game
-          </button>
-        </div>
+        <section id="stageOpp" class="opponent fighter" aria-label="AI 对手状态">
+          <div class="opponent-details">
+            <div class="opponent-heading"><span id="opponentPhase" class="eyebrow">等待开局</span><h2 id="stageOppName">AI 对手</h2><span class="ai-badge">AI</span></div>
+            <div class="vitals">
+              <span class="health"><svg class="icon"><use href="#i-heart"/></svg><span class="sr-only">体力</span><strong id="oppHp">—</strong></span>
+              <span class="dodge"><svg class="icon"><use href="#i-shield"/></svg><span class="sr-only">闪避</span><strong id="oppDodges">—</strong></span>
+              <span id="oppStreak" class="streak">连闪 0/2</span>
+            </div>
+            <div class="opponent-ammo">
+              <span class="live"><svg class="icon"><use href="#i-bullet"/></svg>实弹 <strong id="oppLive">—</strong></span>
+              <span class="blank"><svg class="icon"><use href="#i-bullet"/></svg>空包 <strong id="oppBlank">—</strong></span>
+              <span class="hidden-ammo"><svg class="icon"><use href="#i-hidden"/></svg>底牌 <strong id="oppHidden">—</strong></span>
+            </div>
+          </div>
+          <img class="opponent-portrait" src="/static/assets/rival.svg" alt="戴着宽檐帽的西部枪手对手" width="150" height="156" />
+        </section>
       </header>
 
-      <section class="card arena" aria-live="polite">
-        <section class="side-panel">
-          <div class="panel-title">You</div>
-          <div class="side-row">
-            <div class="side-label">HP</div>
-            <div id="youHp" class="mono side-value"></div>
-          </div>
-          <div class="side-row">
-            <div class="side-label">Dodges</div>
-            <div class="side-value">
-              <span id="youDodges" class="mono"></span>
-              <span id="youDodgesPips" class="pips" aria-hidden="true"></span>
-            </div>
-          </div>
-          <div class="side-row">
-            <div class="side-label">Live</div>
-            <div class="side-value">
-              <span id="youLive" class="mono"></span>
-              <span id="youLivePips" class="pips pips-live" aria-hidden="true"></span>
-            </div>
-          </div>
-          <div class="side-row">
-            <div class="side-label">Blank</div>
-            <div class="side-value">
-              <span id="youBlank" class="mono"></span>
-              <span id="youBlankPips" class="pips pips-blank" aria-hidden="true"></span>
-            </div>
-          </div>
-          <div class="side-row">
-            <div class="side-label">Last</div>
-            <div id="youLast" class="mono side-value"></div>
-          </div>
-        </section>
-
-        <section class="stage-card">
-          <div id="stage" class="stage">
-            <div id="stageYou" class="fighter left">
-              <div id="stageYouName" class="fighter-name"></div>
-              <div class="hp" role="meter" aria-label="Your HP">
-                <div id="stageYouHp" class="hp-fill"></div>
-              </div>
-              <div id="stageYouStats" class="fighter-stats"></div>
-            </div>
-            <div id="stageFx" class="fx" aria-hidden="true"></div>
-            <div id="stageProjectile" class="projectile" aria-hidden="true"></div>
-            <div id="stageOpp" class="fighter right">
-              <div id="stageOppName" class="fighter-name"></div>
-              <div class="hp" role="meter" aria-label="Opponent HP">
-                <div id="stageOppHp" class="hp-fill"></div>
-              </div>
-              <div id="stageOppStats" class="fighter-stats"></div>
-            </div>
-          </div>
-        </section>
-
-        <section class="side-panel">
-          <div class="panel-title">Opponent</div>
-          <div class="side-row">
-            <div class="side-label">HP</div>
-            <div id="oppHp" class="mono side-value"></div>
-          </div>
-          <div class="side-row">
-            <div class="side-label">Dodges</div>
-            <div id="oppDodges" class="mono side-value"></div>
-          </div>
-          <div class="side-row">
-            <div class="side-label">Ammo</div>
-            <div id="oppAmmo" class="mono side-value"></div>
-          </div>
-        </section>
+      <section id="stage" class="duel-scene" aria-label="决斗场景">
+        <div class="scene-marker"><span class="marker-line"></span><span id="roundMeta">序章 · 决定先手</span><span class="marker-line"></span></div>
+        <div class="turn-prompt" aria-live="polite" aria-atomic="true">
+          <span id="phaseMark" class="phase-mark" aria-hidden="true">✦</span>
+          <p id="phaseMeta" class="eyebrow">命运由你出手</p>
+          <h1 id="message">正在进入落日镇</h1>
+          <p id="turnHint" class="turn-hint">检查枪膛，等待对手就位。</p>
+        </div>
+        <div id="actions" class="scene-actions" aria-label="当前回合操作"></div>
+        <div id="stageFx" class="scene-feedback" role="status"></div>
+        <div id="stageProjectile" class="projectile" aria-hidden="true"></div>
+        <p id="error" class="error" role="alert"></p>
       </section>
 
-      <section class="bottom-grid">
-        <section class="card">
-          <h2>Log</h2>
-          <pre id="events" class="mono events"></pre>
+      <section class="lower-row" aria-label="玩家操作与战斗记录">
+        <section id="stageYou" class="player-station fighter" aria-label="己方角色与弹药操作">
+          <div class="player-portrait-wrap"><img class="player-portrait" src="/static/assets/gunslinger.svg" alt="披着风衣的己方西部枪手半身像" width="260" height="370" /></div>
+          <div class="player-profile">
+            <span class="eyebrow">THE GUNSLINGER</span>
+            <h2 id="stageYouName">你</h2>
+            <div class="player-vitals">
+              <span class="health"><svg class="icon"><use href="#i-heart"/></svg><span class="sr-only">体力</span><strong id="youHp">—</strong></span>
+              <span class="dodge"><svg class="icon"><use href="#i-shield"/></svg><span class="sr-only">闪避</span><strong id="youDodges">—</strong></span>
+            </div>
+            <p id="youStreak" class="streak">连闪 0/2</p>
+            <p class="profile-note">看穿虚张声势。<br />留住最后一发。</p>
+          </div>
+          <div class="armory">
+            <div class="armory-heading"><h3>你的弹药</h3><span id="selectionHint">等待回合开始</span></div>
+            <div id="ammoCards" class="ammo-cards" aria-label="选择弹药"></div>
+            <div id="youHidden" class="hidden-hand" aria-label="己方底牌实际类型"></div>
+            <div class="fire-row"><button id="confirmShot" class="fire-button" type="button" disabled><svg class="icon"><use href="#i-bullet"/></svg><span>确认射击</span><svg class="icon arrow"><use href="#i-arrow"/></svg></button><span id="fireHint" class="fire-hint">轮到进攻时选择弹药</span></div>
+          </div>
         </section>
 
-        <section class="card">
-          <h2>Actions</h2>
-          <div id="actions" class="actions"></div>
-          <div id="error" class="error"></div>
-        </section>
+        <aside class="battle-log" aria-labelledby="logTitle">
+          <div class="log-heading"><h2 id="logTitle"><svg class="icon"><use href="#i-log"/></svg>战斗日志</h2><span>FIELD NOTES</span></div>
+          <div id="events" class="log-entries" role="log" aria-live="polite" aria-relevant="additions" tabindex="0"><p class="log-empty">风吹过空荡的街道。决斗尚未开始。</p></div>
+        </aside>
       </section>
+
+      <footer class="status-bar">
+        <span class="game-wordmark">荒野对决 <span>BULLET &amp; DODGE</span></span>
+        <div class="status-controls"><button id="settingsButton" class="text-button" type="button"><svg class="icon"><use href="#i-settings"/></svg>设置</button><span id="connectionStatus" class="connection" role="status" data-status="loading"><span class="status-dot"></span><span id="connectionText">正在连接游戏服务</span></span></div>
+      </footer>
     </main>
 
-    <script src="/static/app.js?v=2"></script>
+    <dialog id="settingsDialog" class="settings-dialog" aria-labelledby="settingsTitle">
+      <form method="dialog"><button class="dialog-close" aria-label="关闭设置">×</button></form>
+      <p class="eyebrow">DUEL SETTINGS</p><h2 id="settingsTitle">决斗设置</h2>
+      <label class="motion-setting"><span>减少动画</span><input id="reduceMotion" type="checkbox" /></label>
+      <h3>生存法则</h3>
+      <p>双方初始体力3、闪避3，实弹与空包各3发。猜拳决定先手，之后交替进攻。</p>
+      <p>选择弹药后确认射击，对手在不知道本次弹种的情况下选择闪避或硬接。实弹硬接扣1体力，空包硬接无事发生。</p>
+      <p>闪避消耗1次。躲过实弹获得1发底牌弹，实弹与空包各有50%概率；连续两次成功额外恢复1次闪避，再重新计数。硬接或闪避空包会断链。</p>
+      <p>底牌实际类型仅持有者可见，本次射击结算后公开实际弹种。体力归零则输；一方无弹跳过进攻，双方无弹则平局。</p>
+      <p class="settings-note">当前使用本地随机 AI。DeepSeek API 尚未接入。</p>
+    </dialog>
+    <script src="/static/app.js?v=4" defer></script>
   </body>
 </html>

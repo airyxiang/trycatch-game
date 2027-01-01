@@ -2,18 +2,24 @@
 
 // Presentation clock is independent of the simulation, which stops on entry
 // into the extraction circle. No gameplay RNG or changes to the player's position.
-window.createPortExtraction = function createPortExtraction(width, height, radius, settings) {
+window.createPortExtraction = function createPortExtraction(width, height, radius, settings, drops, pass) {
   const tau = 2 * Math.PI;
-  const green = "#7effcb", red = "#ff816e", white = "#edf5ff";
+  const green = "#7effcb", blue = "#72dbff", red = "#ff816e", white = "#edf5ff";
   const dark = "#081321";
   let half = width / 2;
   const flightTime = 3.2;
-  const introTime = 4;
+  const jump = window.operationMap === "villa";
+  const insertionFlight = jump ? window.villaAirfield.sequence(settings,drops) : null;
+  const introTime = insertionFlight?.end ?? 5.5;
+  const prologueTime = jump && settings.vipEnabled ? window.villaArrival.duration : 0;
+  let prologueAge = 0;
   let intro = 0;
   let resultDelay = 0;
+  let escapedCar = null, roadWin = false, sledWin = false, sledFilm = null;
+  const roadView=(cx,cy)=>({cx,cy,pass,settings});
   const landingX = -14, landingY = -31;
   function disembark() {
-    return smooth((intro - 1.68) / 0.91);
+    return smooth((intro - 2.3) / .5);
   }
   let elapsed = 0;
   let kills = 0;
@@ -30,24 +36,40 @@ window.createPortExtraction = function createPortExtraction(width, height, radiu
     return pad(Math.floor(seconds / 60)) + ":" + pad(seconds % 60);
   }
 
-  function tick(dt, state, mission, player) {
+  function tick(dt, state, mission, player, team) {
     if (!state.gameOver && intro < introTime) {
-      if (state.focused) intro = intro + dt >= introTime - 1e-9 ? introTime : intro + dt;
+      if (!state.focused) return;
+      if (prologueAge < prologueTime) {
+        const remaining = prologueTime - prologueAge;
+        prologueAge = Math.min(prologueTime, prologueAge + dt);
+        dt = Math.max(0, dt - remaining);
+      }
+      intro = intro + dt >= introTime - 1e-9 ? introTime : intro + dt;
       return;
     }
     if (mission.extract && activated === null) activated = state.time;
     if (!state.gameOver) return;
     if (!report) {
-      resultDelay = state.win ? flightTime : player.hp <= 0 ? 1 : 0;
+      // The intercept window has closed. Continue only the image of the SUV
+      // beyond the bridge, independent of the removed actor and mission clock.
+      if (mission.vipEscaped && team?.vehicle && !team.vehicle.air) {
+        escapedCar = {x:team.vip.x,y:team.vip.y};
+      }
+      roadWin = state.win && mission.extract?.road;
+      sledWin = state.win && mission.extract?.sled;
+      resultDelay = sledWin ? window.villaSled.duration :
+        state.win ? (roadWin ? window.villaArrival.pickupTime : flightTime) :
+        player.hp <= 0 ? 1 : escapedCar ? window.villaArrival.escapeTime : 0;
       report = {
-        win: state.win, reason: state.win ? "撤离成功" : player.hp <= 0 ? "行动中阵亡" : "撤离超时",
+        win: state.win, reason: state.win ? (sledWin ? "雪橇撤离成功" : roadWin ? "公路撤离成功" : "撤离成功") : player.hp <= 0 && !player.down ? "行动中阵亡" : mission.vipEscaped ? "VIP 已逃离" : "撤离超时",
         duration: clock(Math.floor(state.time)), hp: Math.floor(player.hp),
+        target: mission.vipActive ? (mission.vipEscaped ? "逃离" : mission.vipKilled ? "击毙" : "存活") : null,
         villa: mission.villa, files: mission.collected + "/" + mission.safes.length,
         // Bullet hits are resolved after the normal removal pass.
         kills: kills + state.enemies.filter(e => e.hp <= 0).length,
       };
     }
-    elapsed = Math.min(flightTime + 1, elapsed + dt);
+    elapsed = Math.min(Math.max(flightTime,resultDelay) + 1, elapsed + dt);
   }
 
   function text(c, str, x, y, size, color, align = "center") {
@@ -274,13 +296,15 @@ window.createPortExtraction = function createPortExtraction(width, height, radiu
     c.restore();
   }
 
-  function guide(c, ex, player, x, y, time) {
+  function guide(c, ex, player, x, y, time, paired = false) {
     const dx = ex.x - player.x, dy = ex.y - player.y;
     const distance = Math.ceil(Math.hypot(dx, dy));
     const holding = ex.phase === "hold";
-    const ring = radius;
+    const denied = ex.blocked && ex.phase !== "landed";
+    const ring = ex.radius ?? radius;
     const urgent = ex.tLeft <= 10;
-    const color = urgent ? red : green;
+    const route = ex.sled ? "#ffcb58" : ex.road ? blue : green;
+    const color = urgent || denied ? red : route;
     const onScreen = x >= 11 && x <= width - 11 && y >= 11 && y <= height - 11;
     let markerX = x, markerY = y;
     if (holding || ex.phase === "approach") {
@@ -291,17 +315,26 @@ window.createPortExtraction = function createPortExtraction(width, height, radiu
         c.save();
         c.translate(-age * 14 + Math.sin(i * 3 + time) * age * 6, -age * 49);
         c.globalAlpha = 0.29 * (1 - age);
-        circle(c, 3 + age * 10, "#52ffa2");
+        circle(c, 3 + age * 10, ex.road ? blue : "#52ffa2");
         c.restore();
       }
+      c.restore();
+    }
+    if (jump && !ex.sled && ex.phase !== "landed") {
+      c.save();
+      c.translate(x, y);
+      c.strokeStyle = denied ? "#ffac6aaa" : route + "77";
+      c.lineWidth = 1;
+      c.setLineDash([5, 5]);
+      circle(c, settings.airfieldRadius);
       c.restore();
     }
     if (onScreen || holding) {
       c.save();
       c.translate(x, y);
       c.lineWidth = 1.1;
-      c.strokeStyle = green;
-      if (holding) circle(c, ring, "#7effcb0b");
+      c.strokeStyle = color;
+      if (holding) circle(c, ring, route + "0b");
       circle(c, ring);
       c.globalAlpha = 0.7 - (time % 1) * 0.7;
       circle(c, ring + (time % 1) * 8);
@@ -310,8 +343,9 @@ window.createPortExtraction = function createPortExtraction(width, height, radiu
     if (!onScreen) {
       // Intersect the player-to-pad ray with the inset viewport, even at map edges.
       const px = x - dx, py = y - dy;
-      const sx = dx > 0 ? (width - 16 - px) / dx : dx < 0 ? (16 - px) / dx : Infinity;
-      const sy = dy > 0 ? (height - 16 - py) / dy : dy < 0 ? (16 - py) / dy : Infinity;
+      const inset = paired && ex.road ? 39 : 16;
+      const sx = dx > 0 ? (width - inset - px) / dx : dx < 0 ? (inset - px) / dx : Infinity;
+      const sy = dy > 0 ? (height - inset - py) / dy : dy < 0 ? (inset - py) / dy : Infinity;
       const f = Math.max(0, Math.min(sx, sy));
       c.save();
       markerX = Math.max(12, Math.min(width - 12, px + f * dx));
@@ -319,30 +353,40 @@ window.createPortExtraction = function createPortExtraction(width, height, radiu
       c.translate(markerX, markerY);
       circle(c, 10, "#061e20ed");
       c.rotate(Math.atan2(dy, dx));
-      polygon(c, green, 7,0, -5,-5, -2,0, -5,5);
+      polygon(c, route, 7,0, -5,-5, -2,0, -5,5);
       c.restore();
     }
+    if (paired) return {markerX, markerY, distance, route, denied, ring, ex};
     const start = time - activated < 3;
     const covering = crew.shot && time - crew.shot.time < 1;
-    const label = holding ? "可离圈 · 进场 " + (ex.holdSeconds - ex.held).toFixed(1) + "s"
+    const label = ex.sled ? (distance <= ring ? "[ E ] 展开雪橇撤离" : "前往雪橇坡口")
+      : ex.phase === "orbit" ? (ex.road ? "等待清场 · 车辆待命" : "等待清场 · 直升机盘旋")
+      : ex.road && ex.phase === "return" ? (denied ? "清理桥头 · 敌人 " + ex.others :
+        distance <= ring ? "[ E ] 呼叫接应车" : "前往公路桥北侧")
+      : ex.road && ex.phase === "approach" ? "接应车驶入中"
+      : ex.road && ex.phase === "landed" ? "进入蓝圈 · 自动上车"
+      : denied && ex.phase === "return" ? (ex.guards ? "夺取机场 · 守军 " + ex.guards : "清空控制区 · 敌人 " + ex.others)
+      : denied ? "清场 · 进场 " + (ex.holdSeconds - ex.held).toFixed(1) + "s"
+      : holding ? "可离圈 · 进场 " + (ex.holdSeconds - ex.held).toFixed(1) + "s"
       : ex.phase === "approach" ? (covering ? "机枪掩护 · 降落中" : "直升机降落中")
       : covering ? "机枪掩护 · 进圈登机"
-      : ex.phase === "return" && distance <= radius ? "[ E ] 呼叫直升机"
-      : start && distance > 65 ? "全区警报 · 突围撤离"
+      : ex.phase === "return" && distance <= ring ? "[ E ] 呼叫直升机"
+      : ex.id && ex.phase === "return" ? (start ? "刺杀成功 · 前往 " : "前往汇合点 ") + ex.id
+      : !ex.id && start && distance > 65 ? "全区警报 · 突围撤离"
       : ex.phase === "return" ? "返回绿圈 · E 呼叫"
       : "进入绿圈 · 自动登机";
-    const top = markerY < 62 && Math.abs(markerX - half) < 120 ? height - 30 : 8;
+    const top = markerY < 62 && Math.abs(markerX - half) < 120 ? height - (jump ? 52 : 30) : 8;
     c.fillStyle = "#07131ff0";
     c.fillRect(half - 89, top, 178, 21);
     c.fillStyle = color;
     c.fillRect(half - 89, top, 2, 21);
     if (holding || ex.phase === "approach") {
-      c.fillStyle = green;
+      c.fillStyle = route;
       c.fillRect(half - 89, top + 20, 178 * (holding ? ex.held / ex.holdSeconds : ex.approach), 2);
     }
     text(c, label, half - 81, top + 11, 8, white, "left");
-    text(c, distance + " u", half + 40, top + 11, 8, green, "right");
-    text(c, clock(Math.ceil(ex.tLeft)), half + 81, top + 11, 9, color, "right");
+    text(c, distance + " u", half + 40, top + 11, 8, route, "right");
+    text(c, ex.id ?? clock(Math.ceil(ex.tLeft)), half + 81, top + 11, 9, color, "right");
   }
 
   function results(c, progress) {
@@ -359,27 +403,26 @@ window.createPortExtraction = function createPortExtraction(width, height, radiu
     text(c, report.reason, 0, -30, 18, white);
     c.fillStyle = "#172735";
     c.fillRect(-119, -7, 238, 43);
-    const values = [report.villa ? "02" : report.files, report.kills, report.duration, report.hp];
-    [report.villa ? "地图" : "文件", "击倒", "用时", "剩余生命"].forEach((label, i) => {
+    const values = [report.target ?? (report.villa ? "02" : report.files), report.kills, report.duration, report.hp];
+    [report.target ? "VIP" : report.villa ? "地图" : "文件", "击倒", "用时", "剩余生命"].forEach((label, i) => {
       const x = (i - 1.5) * 59;
       text(c, label, x, 5, 7, "#a2b7ca");
       text(c, values[i], x, 23, 11, white);
     });
-    text(c, "ENTER   /   开始下一局", 0, 55, 8, accent);
   }
 
   function insertion(c, state, mission, player, camX, camY) {
     const x = player.x - camX + landingX;
     const y = player.y - camY + landingY;
-    const arriving = intro < 2.35;
-    const flight = arriving ? intro : (intro - 2.35) * 2.16;
+    const arriving = intro < 4.1;
+    const flight = arriving ? intro : (intro - 4.1) * 2.48;
     c.save();
-    helicopter(c, x, y, intro, flight, arriving);
-    const banner = intro >= 1.6;
+    if (!jump) helicopter(c, x, y, intro, flight, arriving);
+    const banner = intro >= (jump ? introTime*.45 : 1.6);
     const label = !state.focused ? "点击画面  /  " + (intro ? "继续行动" : "开始行动")
-      : mission.villa ? (banner ? "山区别墅  /  注意巡逻守卫" : "正在抵达  /  山区")
+      : mission.villa ? (banner ? (mission.vipActive ? "击毙 VIP  /  前往可用撤离点" : "山区别墅  /  注意巡逻守卫") : "小队伞降  /  落地后集结")
       : banner ? "收集 " + mission.safes.length + " 份文件，返回直升机撤离" : "正在抵达  /  港口";
-    c.globalAlpha = 1 - smooth((intro - 3.7) / 0.3);
+    c.globalAlpha = 1 - smooth((intro - (introTime - .3)) / .3);
     c.fillStyle = "#07131fee";
     c.fillRect(half - 106, height - 40, 212, 30);
     c.fillStyle = green;
@@ -390,8 +433,27 @@ window.createPortExtraction = function createPortExtraction(width, height, radiu
   }
 
   // Keep the friendly aircraft readable above fog but below aim and HUD cues.
+  function choices(c, points, player, camX, camY, time) {
+    const sites = points.map(p => guide(c, p, player, p.x-camX, p.y-camY, time, true));
+    const top = sites.some(p => p.markerY < 62 && Math.abs(p.markerX-half) < 110) ? height-67 : 8;
+    sites.forEach(({distance,route,denied,ring,ex},i) => {
+      const y = top+i*17;
+      c.fillStyle = "#07131ff0";c.fillRect(half-89,y,178,16);
+      c.fillStyle = route;c.fillRect(half-89,y,2,16);
+      text(c, ex.id+(ex.road?"  接应车":"  直升机"), half-81,y+8,8,route,"left");
+      text(c, distance+" u",half+10,y+8,8,white,"right");
+      const action = denied ? "清场 · "+(ex.guards+ex.others)+" 人" :
+        distance <= ring ? "[ E ] 呼叫" : ex.road ? "公路桥北侧" : "机场停机坪";
+      text(c,action,half+81,y+8,8,denied ? red : route,"right");
+    });
+  }
+
   function drawSupport(c, ex, time, player, camX, camY) {
     if (!ex?.active || !ex.approach) return;
+    if (ex.road) {
+      const rider = {x:player.x-camX,y:player.y-camY};
+      return window.villaArrival.pickup(c,ex.x-camX,ex.y-camY,time,ex.approach,roadView(camX,camY),0,rider,ex.phase==="orbit");
+    }
     const t = ex.approach * 1.61;
     const plane = flight(ex.x, time, t, true);
     const gap = Math.hypot(player.x - ex.x - plane.dx, player.y - ex.y - plane.dy - plane.bob);
@@ -408,22 +470,40 @@ window.createPortExtraction = function createPortExtraction(width, height, radiu
     c.save();
     const x = ex?.x - camX, y = ex?.y - camY;
     if (report) {
-      if (report.win && elapsed < flightTime) {
-        helicopter(c, x, y, state.time + elapsed, elapsed, false, ex);
+      if (escapedCar && elapsed < resultDelay) {
+        window.villaArrival.escape(c,escapedCar,roadView(camX,camY),state.time+elapsed,elapsed);
+      } else if (report.win && elapsed < resultDelay) {
+        if (ex.road) window.villaArrival.pickup(c,x,y,state.time+elapsed,1,roadView(camX,camY),elapsed);
+        else helicopter(c, x, y, state.time + elapsed, elapsed, false, ex);
+        const labelY = ex.road ? 22 : height - 25;
         c.fillStyle = "#081321e6";
-        c.fillRect(half - 61, height - 34, 122, 18);
-        text(c, elapsed < 0.65 ? "正在登机" : "撤离中  /  AIRBORNE", half, height - 25, 8, green);
+        c.fillRect(half - 61, labelY - 9, 122, 18);
+        if (ex.road) text(c, elapsed < .7 ? "正在上车" : "公路撤离中", half, labelY, 8, blue);
+        else text(c, elapsed < 0.65 ? "正在登机" : "撤离中  /  AIRBORNE", half, labelY, 8, green);
       } else if (elapsed >= resultDelay) {
         results(c, smooth((elapsed - resultDelay) / 0.32));
       }
     } else if (ex.active) {
-      guide(c, ex, player, x, y, state.time);
+      if (ex.phase==="return" && mission.pickups?.length>1) choices(c,mission.pickups,player,camX,camY,state.time);
+      else guide(c, ex, player, x, y, state.time);
     }
     c.restore();
   }
 
   return {
     tick, draw, drawSupport, pad, coverFire,
+    drawSled(c,player,gate,members,makeOperator) {
+      sledFilm ??= window.villaSled.create(player,gate,members,makeOperator(c));
+      c.save();
+      sledFilm(c,width,height,Math.min(elapsed,resultDelay));
+      if (report && elapsed>=resultDelay) results(c,smooth((elapsed-resultDelay)/.32));
+      c.restore();
+    },
+    resetPickup() {
+      activated = null;
+      crew.count = crew.next = 0;
+      crew.shot = null;
+    },
     configure(next) {
       settings = next;
       if (!next.gunnerEnabled) {
@@ -432,12 +512,38 @@ window.createPortExtraction = function createPortExtraction(width, height, radiu
       }
     },
     get introducing() { return !report && intro < introTime; },
-    skipIntro() { intro = introTime; },
+    get prologueTime() { return prologueTime; },
+    get prologueAge() { return prologueAge; },
+    get showingArrival() { return prologueAge < prologueTime; },
+    finishArrival() { prologueAge = prologueTime; },
+    get insertionFlight() { return this.introducing && !this.showingArrival ? insertionFlight : null; },
+    get introAge() { return intro; },
+    get jumpLight() { return 1 - smooth((intro / introTime - .9) / .1); },
+    get pass() { return this.insertionFlight?.pass(intro); },
+    skipIntro() { prologueAge = prologueTime; intro = introTime; },
+    deployment(actor, leader) {
+      if (jump) {
+        const p = insertionFlight.pose(intro, actor.support ? 2 : 1,height);
+        return { x: actor.x+p.x, y: actor.y+p.y, angle: p.angle };
+      }
+      const start = actor.support ? 2.9 : 2.6;
+      if (intro <= start) return null;
+      const progress = smooth((intro - start) / (actor.support ? .9 : .8));
+      const dx = actor.x - leader.x - landingX, dy = actor.y - leader.y - landingY;
+      const direction = Math.atan2(dy, dx);
+      const face = smooth((intro - 3.8) / .7);
+      const angle = direction + Math.atan2(Math.sin(actor.angle - direction), Math.cos(actor.angle - direction)) * face;
+      return { x: actor.x - dx * (1 - progress), y: actor.y - dy * (1 - progress), angle,
+        stride: { phase: progress * Math.hypot(dx, dy) / 36 % 1, angle: direction,
+          weight: Math.min(1, progress * 10, (1 - progress) * 10) } };
+    },
     get arrival() {
       if (report || intro >= introTime) return null;
+      if (this.showingArrival) return { light: window.villaArrival.rotorGain(prologueAge), jumpLight: 1 };
+      if (jump) return { ...insertionFlight.pose(intro,0,height), walk: 1, light: 0, jumpLight: this.jumpLight };
       const walk = disembark();
-      return { walk, light: 1 - smooth((intro - 3.28) / 0.72), x: landingX * (1 - walk), y: landingY * (1 - walk),
-        angle: Math.atan2(-landingY, -landingX) * (1 - smooth((intro - 2.5) / 0.38)) };
+      return { walk, light: 1 - smooth((intro - 4.65) / .85), x: landingX * (1 - walk), y: landingY * (1 - walk),
+        angle: Math.atan2(-landingY, -landingX) * (1 - smooth((intro - 2.7) / 0.38)) };
     },
     get elapsed() { return elapsed; },
     get settled() { return !!report && elapsed >= resultDelay + 0.32; },
@@ -446,8 +552,12 @@ window.createPortExtraction = function createPortExtraction(width, height, radiu
     parked(c, x, y, time, ex) { helicopter(c, x, y, time, 0, false, ex); },
     recordKill() { kills++; },
     get boarding() { return smooth(elapsed / 0.55); },
-    get follow() { return report?.win ? departure(elapsed) : 0; },
-    get flying() { return !!report?.win && elapsed < flightTime; },
+    get roadPan() {
+      if (escapedCar) return 1;
+      return roadWin ? smooth((elapsed-.65)/2.15) : 0;
+    },
+    get follow() { return report?.win && !roadWin && !sledWin ? departure(elapsed) : 0; },
+    get flying() { return !!report?.win && elapsed < resultDelay; },
     get report() { return report; },
   };
 };

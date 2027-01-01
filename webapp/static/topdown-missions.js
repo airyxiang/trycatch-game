@@ -93,7 +93,7 @@ window.createPortMissions = function createPortMissions(world, settings, player,
     const alarm = file.task === "server" && settings.alertEnabled && settings.alertServer > 0 &&
       random() * 100 < settings.serverAlarm;
     if (alarm) alertness.signal("server");
-    notice(alarm ? "下载完成 · 触发警报" : "已获取 " + title(file));
+    notice(alarm ? "下载完成 · 触发警报" : "已获取 " + title(file), 2);
   }
 
   function list() {
@@ -169,24 +169,6 @@ window.createPortMissions = function createPortMissions(world, settings, player,
     c.font = "bold 9px sans-serif";
     c.textBaseline = "middle";
     c.textAlign = "center";
-    const done = files.filter(f => f.collected).length;
-    if (done < files.length) {
-      c.fillStyle = "#071621ed";
-      c.fillRect(width - 115, height - 21, 109, 16);
-      c.fillStyle = "#e4edf4";
-      c.fillText("文件 " + done + "/" + files.length, width - 91, height - 13);
-      files.forEach((s, i) => {
-        c.fillStyle = s.collected ? "#7fffc2" : colors[s.task];
-        c.fillText(s.collected ? "✓" : s.task === "officer" ? "★" : String(s.number), width - 60 + i * 11, height - 13);
-      });
-    }
-    const radio = hint();
-    if (radio) {
-      c.fillStyle = "#071621ed";
-      c.fillRect(width - 139, height - 39, 133, 16);
-      c.fillStyle = "#98e5e1";
-      c.fillText(radio, width - 73, height - 31);
-    }
     const s = files[nearby];
     if (s) {
       const total = duration(s);
@@ -203,5 +185,5 @@ window.createPortMissions = function createPortMissions(world, settings, player,
     c.restore();
   }
 
-  return { tick, start, complete, list, duration, draw, hud, hint, intel, configure(next) { settings = next; } };
+  return { tick, start, locked, complete, list, duration, draw, hud, hint, intel, configure(next) { settings = next; } };
 };

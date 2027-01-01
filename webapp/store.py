@@ -3,29 +3,48 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from typing import Final
+import time
+from typing import Any, Final, TYPE_CHECKING
 
-import redis.asyncio as redis
+if TYPE_CHECKING:
+    import redis.asyncio as redis
 
 from webapp.schemas import SessionModel
 
 
-_REDIS: redis.Redis | None = None
+_REDIS: Any | None = None
 _REDIS_LOOP: asyncio.AbstractEventLoop | None = None
 _KEY_PREFIX: Final[str] = "game:session:"
+_MAX_MEMORY_SESSIONS: Final[int] = 2048
+_MEMORY_SESSIONS: dict[str, tuple[float, str]] = {}
+_MEMORY_LOCK = asyncio.Lock()
 
 
-def redis_url() -> str:
-    return os.environ.get("REDIS_URL", "redis://localhost:6379/0")
+def store_backend() -> str:
+    return os.environ.get("STORE_BACKEND", "memory").strip().lower()
 
 
-def get_redis() -> redis.Redis:
+def redis_url() -> str | None:
+    url = os.environ.get("REDIS_URL")
+    if url is None:
+        return None
+    url = url.strip()
+    return url or None
+
+
+def get_redis() -> Any:
     global _REDIS
     global _REDIS_LOOP
 
+    url = redis_url()
+    if url is None:
+        raise RuntimeError("Redis is not configured (REDIS_URL missing).")
+
+    import redis.asyncio as redis  # local import; optional dependency
+
     loop = asyncio.get_running_loop()
     if _REDIS is None or _REDIS_LOOP is not loop:
-        _REDIS = redis.from_url(redis_url(), decode_responses=True)
+        _REDIS = redis.from_url(url, decode_responses=True)
         _REDIS_LOOP = loop
     return _REDIS
 
@@ -39,20 +58,62 @@ async def close_redis() -> None:
     await _REDIS.close()
     _REDIS = None
     _REDIS_LOOP = None
+    async with _MEMORY_LOCK:
+        _MEMORY_SESSIONS.clear()
 
 
 def session_key(game_id: str) -> str:
     return f"{_KEY_PREFIX}{game_id}"
 
 
+async def _memory_cleanup(now: float) -> None:
+    if not _MEMORY_SESSIONS:
+        return
+    expired = [k for k, (exp, _) in _MEMORY_SESSIONS.items() if exp <= now]
+    for k in expired:
+        _MEMORY_SESSIONS.pop(k, None)
+
+
 async def load_session(game_id: str) -> SessionModel | None:
-    raw = await get_redis().get(session_key(game_id))
-    if raw is None:
-        return None
+    key = session_key(game_id)
+
+    if store_backend() == "redis":
+        try:
+            raw = await get_redis().get(key)
+        except Exception:
+            raw = None
+        if raw is None:
+            return None
+        data = json.loads(raw)
+        return SessionModel.model_validate(data)
+
+    now = time.time()
+    async with _MEMORY_LOCK:
+        await _memory_cleanup(now)
+        item = _MEMORY_SESSIONS.get(key)
+        if item is None:
+            return None
+        exp, raw = item
+        if exp <= now:
+            _MEMORY_SESSIONS.pop(key, None)
+            return None
     data = json.loads(raw)
     return SessionModel.model_validate(data)
 
 
 async def save_session(session: SessionModel) -> None:
     payload = json.dumps(session.model_dump(mode="json"))
-    await get_redis().set(session_key(session.game_id), payload, ex=session.ttl_seconds)
+
+    key = session_key(session.game_id)
+    if store_backend() == "redis":
+        try:
+            await get_redis().set(key, payload, ex=session.ttl_seconds)
+            return
+        except Exception:
+            return
+
+    exp = time.time() + int(session.ttl_seconds)
+    async with _MEMORY_LOCK:
+        if len(_MEMORY_SESSIONS) >= _MAX_MEMORY_SESSIONS:
+            _MEMORY_SESSIONS.pop(next(iter(_MEMORY_SESSIONS)), None)
+        _MEMORY_SESSIONS[key] = (exp, payload)

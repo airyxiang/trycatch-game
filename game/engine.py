@@ -14,6 +14,7 @@ from game.models import (
     RPS,
     TurnContext,
 )
+from game.rules import resolve_defense
 from game.strategies import Strategy
 
 
@@ -58,13 +59,16 @@ class GameEngine:
             (RPS.PAPER, RPS.ROCK),
         }
 
-    def _view(self, player: PlayerState) -> PlayerView:
+    def _view(self, player: PlayerState, *, private: bool = True) -> PlayerView:
         return PlayerView(
             name=player.name,
             hp=player.hp,
             dodges_left=player.dodges_left,
             live_bullets=player.ammo.live,
             blank_bullets=player.ammo.blank,
+            hidden_bullets=tuple(player.ammo.hidden) if private else (),
+            hidden_count=len(player.ammo.hidden),
+            dodge_streak=player.dodge_streak,
         )
 
     def decide_first_attacker(self, *, strat_a: Strategy, strat_b: Strategy) -> int:
@@ -103,7 +107,7 @@ class GameEngine:
                 continue
 
             attacker_view = self._view(attacker)
-            defender_view = self._view(defender)
+            defender_view = self._view(defender, private=False)
             context = TurnContext(
                 turn_index=turn_index,
                 attacker=attacker_view,
@@ -116,21 +120,19 @@ class GameEngine:
                     f"{attacker.name} cannot fire {bullet_type} (insufficient ammo)."
                 )
 
-            defender_dodged = strategies[1 - attacker_index].choose_dodge(context=context)
+            defense_context = TurnContext(
+                turn_index=turn_index,
+                attacker=self._view(attacker, private=False),
+                defender=self._view(defender),
+            )
+            defender_dodged = strategies[1 - attacker_index].choose_dodge(context=defense_context)
             if defender_dodged and defender.dodges_left <= 0:
                 raise GameRuleError(f"{defender.name} tried to dodge with 0 dodges left.")
 
-            attacker.ammo.fire(bullet_type)
-
-            hit = False
-            if defender_dodged:
-                defender.dodges_left -= 1
-                if bullet_type is BulletType.LIVE:
-                    defender.ammo.recover_live(1)
-            else:
-                if bullet_type is BulletType.LIVE:
-                    defender.hp -= 1
-                    hit = True
+            bullet_type = attacker.ammo.fire(bullet_type)
+            hit, rewarded, bonus = resolve_defense(
+                defender, bullet_type=bullet_type, dodged=defender_dodged, rng=self.rng
+            )
 
             events.append(
                 GameEvent(
@@ -147,6 +149,9 @@ class GameEngine:
                     defender_live_after=defender.ammo.live,
                     defender_blank_after=defender.ammo.blank,
                     defender_dodges_left_after=defender.dodges_left,
+                    defender_dodge_streak_after=defender.dodge_streak,
+                    hidden_bullet_awarded=rewarded,
+                    dodge_bonus=bonus,
                 )
             )
 

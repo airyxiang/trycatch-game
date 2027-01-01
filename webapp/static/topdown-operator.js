@@ -73,6 +73,7 @@ const portOperatorAtlas = (() => {
     v2.weapons = {
       smg: sprite(sheet, 82, 776, 52, 222, magenta),
       rail: sprite(sheet, 228, 776, 58, 222, magenta),
+      akm: sprite(sheet, 382, 781, 44, 208, magenta),
       pistol: sprite(sheet, 524, 829, 50, 127, magenta),
       magazine: sprite(sheet, 1190, 841, 51, 108, magenta),
       extended: sprite(sheet, 1279, 841, 52, 108, magenta),
@@ -153,8 +154,10 @@ window.createPortOperator = function createPortOperator(c, debug) {
     const step = p.stepping ? Math.sin(p.stridePhase * 2 * Math.PI) : 0;
     const drift = p.stepping ? Math.sin(p.legAngle - p.angle) : 0;
     const follow = 1 - Math.exp(-dt * 12);
-    sway += ((step + drift) * (p.sprinting ? 0.32 : p.sneaking ? 0.07 : 0.16) - sway) * follow;
-    lift += ((p.stepping ? (p.sprinting ? 1 : p.sneaking ? 0.15 : 0.35) : 0) - lift) * follow;
+    const slide = p.dodge?.slide ? Math.sin(Math.PI*p.rollT/p.dodge.duration) : 0;
+    const cross = slide ? p.dodge.y*Math.cos(p.angle)-p.dodge.x*Math.sin(p.angle) : 0;
+    sway += (slide*cross*.55 + (step + drift) * (p.sprinting ? 0.32 : p.sneaking ? 0.07 : 0.16) - sway) * follow;
+    lift += (slide*.85 + (p.stepping ? (p.sprinting ? 1 : p.sneaking ? 0.15 : 0.35) : 0) - lift) * follow;
   }
 
   function oval(x, y, w, h, color, angle = 0) {

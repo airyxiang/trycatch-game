@@ -87,6 +87,9 @@ async def api_action(game_id: str, payload: ActionRequest) -> StateResponse:
     if session is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Game not found.")
 
-    resolve_action(session, bullet_type=payload.bullet_type, dodge=payload.dodge)
+    resolve_action(
+        session, bullet_type=payload.bullet_type, dodge=payload.dodge,
+        hidden_index=payload.hidden_index,
+    )
     await save_session(session)
     return to_state_response(session)

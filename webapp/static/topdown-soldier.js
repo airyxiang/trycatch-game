@@ -99,7 +99,7 @@ window.createPortSoldier = function createPortSoldier() {
   box(g, -0.7, -4.3, 1.4, 0.47, trim);
   box(g, -1.55, 2.39, 3.1, 0.9, "#343a27");
 
-  function legs(c, step, angle) {
+  function legs(c, step, angle, landing) {
     const weight = step?.weight ?? 0;
     const delta = (step?.angle ?? angle) - angle;
     c.save();
@@ -109,9 +109,10 @@ window.createPortSoldier = function createPortSoldier() {
       const swing = Math.max(0, phase * 2 - 1);
       const lift = Math.sin(Math.PI * swing) * weight;
       const travel = phase < 0.5 ? stride * (phase - 0.25) : stride * 0.25 * Math.cos(Math.PI * swing);
-      const foot = s * 3.3 * (1 - weight) + travel * weight;
-      const x = s * (3.54 + 0.85 * weight + lift);
-      const knee = foot * 0.55 - 1.8 * lift;
+      const bend = landing?.bend ?? 0;
+      const foot = s * 3.3 * (1 - weight) + travel * weight - 3*(landing?.brace ?? 0);
+      const x = s * (3.54 + 0.85 * weight + lift + 2.2*bend);
+      const knee = foot * 0.55 - 1.8 * lift - 5*bend;
       line(c, s * 2, 1, x, foot, 4.35, ink);
       line(c, s * 2, 1, x, foot, 3.4, cloth);
       oval(c, x, knee, 1.85, 2.05, "#303729");
@@ -125,18 +126,18 @@ window.createPortSoldier = function createPortSoldier() {
     c.restore();
   }
 
-  function arm(c, s, hand, bob) {
+  function arm(c, s, hand, bob, reach=0) {
     const elbow = s * (s < 0 ? 6.2 : 7.2);
     const y = (s < 0 ? -7 : -4.8) + bob;
     for (const [width, color] of [[4.4, ink], [3.37, cloth], [1.58, "#89945b"]]) {
       line(c, s * 5.6, 0, elbow, y, width, color);
-      line(c, elbow, y, s * 0.8, hand, width, color);
+      line(c, elbow, y, s * 0.8 + (s<0?-4.8:2.4)*reach, hand, width, color);
     }
     oval(c, elbow, y, 1.9, 1.72, "#37402e");
     line(c, elbow - 0.95, y - 0.82, elbow + 0.94, y - 0.82, 0.5, trim);
   }
 
-  function rifle(c, recoil, held = true) {
+  function rifle(c, recoil, held = true, gun) {
     c.save();
     c.translate(0, recoil);
     box(c, -0.73, -muzzle, 1.46, 13, ink);
@@ -149,6 +150,18 @@ window.createPortSoldier = function createPortSoldier() {
     box(c, -1.37, -10.2, 2.74, 3.12, "#161a1a");
     box(c, -0.82, -9.83, 1.64, 1.95, "#687170");
     box(c, -0.85, -10.25, 1.7, 0.49, "#f19f53");
+    if (gun) {
+      const ak = gun.definition.id === "AKM";
+      if (ak) {
+        box(c, -1.5, -16, 3, 4.4, "#81422b");
+        box(c, -.9, -15.8, .75, 4.1, "#daa05b");
+        box(c, -.67, -22, 1.34, 4, ink);
+      }
+      if (!gun.fitted.Sight) box(c, -1.1, -10.25, 2.2, 2.6, "#384348");
+      if (gun.fitted.Side) box(c, 1.1, -14.6, 1, 1.5, "#fe594f");
+      if (gun.silenced) box(c, -1.28, -gun.muzzle, 2.56, 6, "#161d22");
+      if (gun.fitted.Muzzle === "COMPENSATOR") box(c, -1, -gun.muzzle, 2, 1.7, "#8b9392");
+    }
     if (!held) {
       box(c, -0.85, -5.5, 1.7, 3.2, ink);
       box(c, -1.27, -3.2, 2.54, 1.32, "#343834");
@@ -189,7 +202,15 @@ window.createPortSoldier = function createPortSoldier() {
     c.restore();
   }
 
-  function helmet(c, role) {
+  function helmet(c, role, color) {
+    if (color) {
+      oval(c, 0, 0, 4.5, 4.2, "#0c1c29");
+      oval(c, -.3, -.3, 3.9, 3.5, "#385065");
+      box(c, -2.9, -2.8, 5.8, 1.2, color);
+      box(c, -2.4, .2, 4.8, 1.7, "#1a2d3a");
+      box(c, -4.8, -.7, 1.4, 3, "#101b21");
+      return;
+    }
     if (role === "heavy") {
       oval(c, 0, 0, 4.65, 4.4, "#263748");
       oval(c, -0.55, -0.4, 3.65, 3.4, "#536c81");
@@ -203,34 +224,113 @@ window.createPortSoldier = function createPortSoldier() {
     }
   }
 
-  function draw(c, e, x, y, player) {
+  // Short highlights on the crown and shoulder caps, in the actor's local pose.
+  function rim(c, color, shoulder, radius, headY, shoulderY) {
+    c.lineCap = "round";
+    c.strokeStyle = color;
+    c.lineWidth = .65;
+    c.beginPath();
+    c.arc(0, headY, 4.1, Math.PI * 1.05, Math.PI * 1.44);
+    c.stroke();
+    for (const side of [-1, 1]) {
+      c.beginPath();
+      c.ellipse(side * shoulder, shoulderY, radius, radius * 1.22, 0,
+        Math.PI * (side < 0 ? 1.01 : 1.5), Math.PI * (side < 0 ? 1.39 : 1.81));
+      c.stroke();
+    }
+  }
+
+  // Feet follow travel while the weapon stays on the target during a slide.
+  function entryPose(c, motion, t, bend, front) {
+    const slide = motion.slide;
+    c.save();
+    c.rotate(motion.angle + Math.PI/2);
+    const pitch = Math.sin(2*Math.PI*t);
+    for (const side of [-1,1]) {
+      const knee = side*(slide && side<0 ? 7 : 4);
+      const boot = slide ? (side<0 ? -7 : -16) : 9*pitch;
+      const y = slide ? -8 : 5*pitch;
+      const x = side*(slide ? 3 : 5);
+      for (const [width,color] of [[5,ink],[3.8,cloth]]) {
+        line(c,side*2,1,knee,y*bend,width,color);
+        line(c,knee,y*bend,x,boot*bend,width-.6,color);
+      }
+      oval(c,knee,y*bend,2.3,2.1,"#343e35");
+      oval(c,x,boot*bend,2,2.9,"#181c17",side*.22);
+    }
+    if (!slide && front) {
+      oval(c,0,0,6,4.4,ink);
+      oval(c,0,-.6,5,3.7,"#50583a");
+      box(c,-4,-1,8,1,trim);
+    }
+    c.restore();
+  }
+
+  function draw(c, e, x, y, player, step = gait.get(e)) {
     const role = e.profile?.role;
-    const step = gait.get(e);
     const bob = step ? Math.sin(step.phase * 4 * Math.PI) * 0.35 * step.weight : 0;
     const recoil = 1.48 * (e.shootT / 0.08) ** 2;
     c.save();
     c.translate(x, y);
     insignia(c, role);
     oval(c, 0, 2, 8.65, 6.5, "#0d12134d");
-    legs(c, step, e.angle);
-    c.rotate(e.angle + Math.PI / 2);
+    const motion = e.entry;
+    const t = motion ? 1-motion.rollT/motion.duration : 0;
+    const bend = Math.min(1, Math.sin(t*Math.PI)*1.6);
+    const tuck = motion && !motion.slide ? bend : 0;
+    const front = tuck && t>.29 && t<.71;
+    if (!motion) legs(c, step, e.angle, e.landing);
+    else {
+      if (!front) entryPose(c,motion,t,bend,false);
+      c.rotate(motion.angle+Math.PI/2);
+      c.translate(0,motion.slide ? bend*3 : -Math.sin(t*2*Math.PI)*3);
+      c.scale(1-.1*tuck,1-(motion.slide ? .18*bend : .46*tuck));
+      c.rotate(-motion.angle-Math.PI/2);
+    }
+    c.rotate(e.angle + Math.PI / 2 + .36*tuck);
+    const reach=e.smokeThrow ? Math.sin(Math.PI*e.smokeThrow.left/.45) : e.landing?.reach ?? 0;
+    if (e.landing) {
+      c.translate(0,-2*e.landing.bend);
+      c.scale(1,1-.19*e.landing.bend);
+    }
+    if (e.color && e.sneaking) c.scale(.94, .84);
+    if (e.color && e.reload > 0) c.rotate(-.55 * Math.sin(Math.PI * e.reload / 1.25));
     const grip = player?.melee?.grab && player.melee.target === e ? player.melee : null;
     const twist = grip?.kind === "twist";
-    const snap = grip ? ease(grip.age / grip.duration, 0.4, 0.57) : 0;
+    const snap = grip ? ease(grip.age / grip.duration, grip.move ? .18 : .4, grip.move ? .45 : .57) : 0;
     if (grip) {
       c.translate(0, 1.5 * snap);
-      c.rotate(twist ? snap * 0.48 : -snap * 0.23);
+      c.rotate(grip.move ? grip.side * snap * .42 : twist ? snap * 0.48 : -snap * 0.23);
     } else if (e.stagger > 0) {
       const t = 1.2 - e.stagger;
       c.translate(0, Math.sin(Math.min(1, t / 0.34) * Math.PI) * 3);
       c.rotate(Math.sin(t * 15) * 0.48 * e.stagger / 1.2);
     }
-    arm(c, -1, -11.4 + recoil, bob);
-    arm(c, 1, -6.66 + recoil, bob);
+    const dressing = e.med?.duration > 0 || e.aid?.treating;
+    const wrap = dressing ? Math.sin((e.aid?.elapsed ?? e.med.elapsed) * 10) : 0;
+    if (dressing) {
+      c.scale(1, .86);
+      c.save();
+      c.rotate(1.25);
+      rifle(c, 6, false, e.weapon);
+      c.restore();
+    }
+    arm(c, -1, dressing ? -7 : -11.4 + recoil + 9.8*reach, bob, reach);
+    arm(c, 1, dressing ? -7 + wrap : -6.66 + recoil, bob, reach);
     c.drawImage(gear, -10, -10 + bob, 20, 20);
+    if (e.color) {
+      for (const side of [-1, 1]) {
+        oval(c, 6 * side, 0, 2.5, 3.1, "#273849");
+        box(c, 6 * side - 1.9, -.5, 3.8, 1.5, e.color);
+      }
+      box(c, -4.4, 2.1, 8.8, 5.5, "#182b39");
+      box(c, -3.7, 3, 7.4, 3.8, "#445c6b");
+      box(c, -2.3, 4.5, 4.6, .8, e.color);
+      if (e.support) line(c, 3, 5, 4, 10, .7, "#18242a");
+    }
     c.save();
     if (twist) c.rotate(snap * 0.82);
-    helmet(c, role);
+    helmet(c, role, e.color);
     c.restore();
     if (role === "heavy") {
       for (const side of [-1, 1]) {
@@ -239,8 +339,33 @@ window.createPortSoldier = function createPortSoldier() {
         box(c, side * 6.8 - 1.8, -2, 3.6, 1, accents.heavy);
       }
     }
-    rifle(c, recoil);
-    if (role === "sniper") {
+    const heavy = role === "heavy";
+    rim(c, e.color ? "#bceaffb8" : "#ffda9ec4", heavy ? 6.8 : 5.9, heavy ? 2.8 : 2.3, -.25, bob);
+    if (dressing) {
+      line(c, -6, -7, -.5, -7, 3, cloth);
+      line(c, -4, -7, -2, -7, 3.5, "#e1eee4");
+      line(c, 7, -5, -3 + wrap, -7 + wrap, 2.8, cloth);
+      oval(c, -3 + wrap, -7 + wrap, 1.6, 1.2, "#354438");
+    } else if (reach) {
+      c.save();
+      c.translate(2.4*reach,-6.66);
+      c.rotate(.76*reach);
+      rifle(c,6.66,false,e.weapon);
+      c.restore();
+      oval(c,-1-4.6*reach,-11.4+9.8*reach,1.65,1.8,"#30372b");
+      oval(c,1.35+2.4*reach,-6.66,1.65,1.8,"#30372b");
+    } else if (tuck) {
+      c.save();
+      c.translate(0,-5);
+      c.rotate(1.25*tuck);
+      rifle(c,5+4*tuck,true,e.weapon);
+      c.restore();
+      if (front) {
+        c.rotate(-e.angle-Math.PI/2-.36*tuck);
+        entryPose(c,motion,t,bend,true);
+      }
+    } else rifle(c, recoil, true, e.weapon);
+    if (role === "sniper" && !tuck) {
       box(c, -1.1, -11 + recoil, 2.2, 4, "#1c1924");
       box(c, -1, -11 + recoil, 2, 1, accents.sniper);
       const distance = Math.hypot(player.x - e.x, player.y - e.y);
@@ -254,6 +379,18 @@ window.createPortSoldier = function createPortSoldier() {
     }
     if (e.hitT > 0) oval(c, 0, 0, 8, 6, "rgba(255,89,64," + 0.36 * e.hitT / 0.16 + ")");
     c.restore();
+    if (e.flashT > 0) {
+      c.save();
+      c.translate(x, y - 12);
+      c.globalAlpha = Math.min(1, e.flashT * 5);
+      c.rotate(e.flashT * 3);
+      for (let i = 0; i < 3; i++) {
+        line(c, 0, -5, 0, -1, 1.4, "#ffed91");
+        line(c, -1.5, -3, 1.5, -3, 1, "#fffbd3");
+        c.rotate(2 * Math.PI / 3);
+      }
+      c.restore();
+    }
   }
 
   const fallTime = 0.65;
@@ -263,8 +400,7 @@ window.createPortSoldier = function createPortSoldier() {
     return v * v * (3 - 2 * v);
   }
 
-  function fall(e, covers) {
-    const impact = e.impactAngle ?? e.angle + Math.PI;
+  function fall(e, covers, impact = e.impactAngle ?? e.angle + Math.PI) {
     const index = (Math.round((impact - e.angle) / quarter) % 4 + 4) % 4;
     const turn = [0, quarter, Math.PI, -quarter][index];
     // Use position for variation without advancing the simulation's random stream.
@@ -300,7 +436,7 @@ window.createPortSoldier = function createPortSoldier() {
     }
     const relative = e.angle + quarter - angle;
     return {
-      role: e.profile?.role, age: 0, direction: ["front", "right", "back", "left"][index], side,
+      weapon: e.weapon, role: e.profile?.role, color: e.color, age: 0, direction: ["front", "right", "back", "left"][index], side,
       angle, facing: Math.atan2(Math.sin(relative), Math.cos(relative)), variation, walls,
       gunSide, shiftX, shiftY,
       stride: gait.get(e), recoil: 1.48 * (e.shootT / 0.08) ** 2,
@@ -351,7 +487,7 @@ window.createPortSoldier = function createPortSoldier() {
     oval(c, -0.83, -1.38, 2.55, 2.1, "#9ca464");
     box(c, -2.63, -2.16, 2.1, 1.4, "#616e3f");
     box(c, 0.72, -1.1, 2.46, 1.46, "#59653c");
-    helmet(c, f.role);
+    helmet(c, f.role, f.color);
     if (back || side) {
       oval(c, -side * 1.52, 1.5, side ? 2.1 : 3.42, 2.93, "#151b18");
       line(c, -2.31 - side, 0.35, 2.31 - side, 0.35, 1.28, "#2b2317");
@@ -365,8 +501,8 @@ window.createPortSoldier = function createPortSoldier() {
     const spread = ease(t, 0.09, 0.45);
     const release = ease(t, 0.11, 0.36);
     const ground = ease(t, 0.21, 0.44);
-    const bounce = Math.sin(Math.PI * ease(t, 0.43, 0.56));
-    const slide = ease(t, 0.39, fallTime);
+    const bounce = f.duration ? 0 : Math.sin(Math.PI * ease(t, 0.43, 0.56));
+    const slide = f.duration ? 0 : ease(t, 0.39, fallTime);
     const v = f.variation;
     const side = f.side;
     const hero = f.operator;
@@ -430,13 +566,21 @@ window.createPortSoldier = function createPortSoldier() {
       c.translate(0, -12 * spread);
       c.rotate(f.facing + side * 0.24 * spread);
       c.drawImage(gear, -10, -10, 20, 20);
-      helmet(c, f.role);
+      helmet(c, f.role, f.color);
       c.restore();
     } else {
       fallenGear(c, f, spread);
     }
     c.restore();
 
+    // A living soldier keeps the rifle slung against the torso while getting up.
+    if (f.duration) {
+      c.translate(f.gunSide * 4 * spread, 4 * spread);
+      c.rotate(f.facing * (1 - spread) + f.gunSide * .32 * spread);
+      rifle(c, 0, t < .15, f.weapon);
+      return;
+    }
+    if (f.weapon) return; // The recoverable gun is drawn by the loot layer.
     // The rifle pivots about its centre, then slides to a stop separately.
     const fly = ease(t, 0.12, 0.48);
     const spin = ease(t, 0.12, 0.6);
@@ -474,5 +618,19 @@ window.createPortSoldier = function createPortSoldier() {
     c.restore();
   }
 
-  return { draw, update, muzzle, fall, drawFall, fallTime };
+  function drawCasualty(c,a,x,y) {
+    const f = a.down?.fall ?? a.risePose;
+    if (!a.down) f.age = fallTime * a.rising / .55;
+    c.save();
+    c.translate(x,y);
+    if (a.down && f.age >= fallTime) {
+      const breath = Math.sin(a.down.age * 3.5);
+      c.rotate(.035 * breath);
+      c.scale(1,1 + .035 * breath);
+    }
+    drawFall(c,f,0,0);
+    c.restore();
+  }
+
+  return { draw, rim, update, muzzle, fall, drawFall, drawCasualty, fallTime };
 };

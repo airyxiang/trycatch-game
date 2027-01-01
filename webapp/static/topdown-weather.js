@@ -7,7 +7,7 @@ window.createPortWeather = function createPortWeather() {
   const c = canvas.getContext("2d");
   const presets = {
     晴天: [0, 1, 25], 阴天: [0, .82, 15], 小雨: [.3, .78, 20],
-    大雨: [.75, .68, 25], 雷暴: [1, .55, 15],
+    大雨: [.75, .68, 25], 雷暴: [1, .55, 15], 小雪: [0, .91, 20], 大雪: [0, .91, 20],
   };
   let options, world, mode, next, bolt, pulses, direction;
   let lastX, lastY, lastStep = 0, dryMask = false;
@@ -18,9 +18,10 @@ window.createPortWeather = function createPortWeather() {
     next = now() + (mode === "雷暴" ? delay : mode === "大雨" ? delay * 3 : Infinity);
   }
   function roll() {
-    let value = Math.random() * 100;
+    let value = Math.random() * (world?.villa ? 100 + presets.小雪[2] + presets.大雪[2] : 100);
     mode = options.weather === "随机"
       ? Object.keys(presets).find(k => (value -= presets[k][2]) < 0) : options.weather;
+    if (world?.villa) world.snow = mode === "小雪" || mode === "大雪";
     bolt = -Infinity;
     schedule();
     return mode;
@@ -34,6 +35,8 @@ window.createPortWeather = function createPortWeather() {
   }
   function reset(map) {
     world = map;
+    snow = null;
+    dryMask = false;
     lastX = lastY = undefined;
     steps.length = 0;
     options = null;
@@ -41,6 +44,7 @@ window.createPortWeather = function createPortWeather() {
   function configure(w, h, settings) {
     if (canvas.width !== w || canvas.height !== h) {
       dryMask = false;
+      snow = null;
       canvas.width = w;
       canvas.height = h;
     }
@@ -90,6 +94,170 @@ window.createPortWeather = function createPortWeather() {
     c.lineWidth = near ? .88 : .56;
     c.stroke();
   }
+  function smooth(x) {
+    x = Math.max(0, Math.min(1, x));
+    return x*x*(3-2*x);
+  }
+  // Each band has overlapping fall speeds and a continuous range of camera depths.
+  const bands = [
+    { count:140, diameter:[.4,.9], speed:[6,16],   opacity:[.12,.28], depth:[1,1.03],    wake:.22, lag:.16 },
+    { count:140, diameter:[.8,1.5], speed:[12,32], opacity:[.25,.5],  depth:[1.03,1.1],  wake:.48, lag:.09 },
+    { count:100, diameter:[1.4,2.8], speed:[24,65],opacity:[.4,.75],  depth:[1.1,1.28],  wake:.92, lag:.03 },
+    { count:20, diameter:[3,6], speed:[50,110],   opacity:[.15,.4],  depth:[1.32,1.62], wake:1.24, lag:0 },
+  ];
+  let snow;
+  const margin = 10;
+  function snowPool(cx, cy, t) {
+    // A private seed keeps snowfall independent of mission rolls and frame rate.
+    let n = 0;
+    const random = () => hash(++n, world.seed ?? 1);
+    const between = ([lo,hi]) => lo + random()*(hi-lo);
+    const layers = bands.map(band => Array.from({length:band.count}, () => ({
+      x: random()*(canvas.width + 2*margin) - margin,
+      y: random()*(canvas.height + 2*margin) - margin,
+      radius: between(band.diameter)/2, speed: between(band.speed),
+      opacity: between(band.opacity), depth: between(band.depth),
+      phase: random()*Math.PI*2, sway: .8 + random()*2.2, amplitude: .08 + random()*.46,
+      spin: (random() < .5 ? -1 : 1)*(.9 + random()*3.6),
+      drag: .45 + random()*.95, response: 2 + random()*6, flow: 0,
+      wx: 0, wy: 0, roll: 0,
+    })));
+    return {layers, cx, cy, t, elapsed:0};
+  }
+
+  // Cache a soft disc for the few flakes close enough to be out of focus.
+  const discs = {};
+  function softDisc(mask) {
+    if (discs[mask]) return discs[mask];
+    const tile = document.createElement("canvas");
+    tile.width = tile.height = 32;
+    const brush = tile.getContext("2d");
+    const g = brush.createRadialGradient(16,16,0,16,16,16);
+    const ink = mask ? "#ff0000" : "#f3fbff";
+    g.addColorStop(0,ink);
+    g.addColorStop(.35,ink+"c0");
+    g.addColorStop(1,ink+"00");
+    brush.fillStyle = g;
+    brush.fillRect(0,0,32,32);
+    return discs[mask] = tile;
+  }
+
+  function wrap(value, length) {
+    if (value >= -margin && value < length+margin) return value;
+    const span = length + 2*margin;
+    return value - Math.floor((value+margin)/span)*span;
+  }
+
+  // Sample velocity in aircraft coordinates. A short prop wash breaks into
+  // counter-rotating eddies that travel down each propeller track.
+  function slipstream(p, band, wake, scale, power, life, dt) {
+    const dx = (p.x - canvas.width/2)/scale, dy = (p.y - canvas.height/2)/scale;
+    const along = dx*wake.ux + dy*wake.uy, across = dy*wake.ux - dx*wake.uy;
+    const delay = (band.lag + (8-p.response)*.014)*Math.min(1,life);
+    const elapsed = wake.delta - .5*dt - along/wake.speed;
+    let forward = 0, lateral = 0;
+    for (const prop of wake.propellers) {
+      const age = elapsed + prop.x/wake.speed - delay;
+      if (age <= 0 || age >= life-delay) continue;
+      const side = Math.sign(prop.across);
+      const offset = across - prop.across;
+      const width = 119 + 66*smooth(age/.8);
+      if (Math.abs(offset) >= width) continue;
+      const distance = offset/width;
+      const envelope = smooth(1-Math.abs(distance)) * smooth(age/.09) *
+        (1-smooth(age/(life-delay)));
+      const burst = 1-smooth((age-.13)/.42);
+      const eddy = along*.034 - age*5.8 + side*1.7;
+      const flutter = p.phase + age*(8 + p.response) + offset*.043;
+      const strength = envelope*power*band.wake*(.45 + .7*p.drag);
+      forward += strength*(235*burst + 118*side*distance*Math.cos(eddy) + 58*Math.sin(flutter));
+      lateral += strength*(215*distance*burst + 108*side*Math.sin(eddy) + 78*Math.cos(flutter));
+    }
+    p.wx = forward*wake.ux - lateral*wake.uy;
+    p.wy = forward*wake.uy + lateral*wake.ux;
+  }
+
+  function downwash(p,band,rotor,t) {
+    const dx=p.x-rotor.x, dy=p.y-rotor.y;
+    const distance=Math.max(1,Math.hypot(dx,dy));
+    const r=distance/rotor.radius;
+    const gust=rotor.power*band.wake*p.drag*smooth(r*6)*(1-smooth((r-.34)/.66));
+    const outward=gust*(148+47*Math.sin(t*p.response+p.phase));
+    const swirl=gust*(52+35*Math.cos(distance*.13-t*5+p.phase));
+    p.wx=(dx*outward-dy*swirl)/distance;
+    p.wy=(dy*outward+dx*swirl)/distance;
+  }
+
+  function flakes(ctx, cx, cy, t, mask = false, wake, rotor) {
+    const heavy = mode === "大雪";
+    const density = (heavy ? options.heavySnowAmount : options.snowAmount) / 200;
+    if (!density) return;
+    snow ??= snowPool(cx,cy,t);
+    const dt = Math.max(0,Math.min(.1,t-snow.t));
+    const panX = cx-snow.cx, panY = cy-snow.cy;
+    snow.cx = cx;
+    snow.cy = cy;
+    snow.t = t;
+    snow.elapsed += dt;
+    const time = snow.elapsed;
+    const slope = Math.tan(options.windAngle * Math.PI / 180);
+    const wind = (heavy ? options.heavySnowWind : options.windChange) / 100;
+    const life = options.snowWakeTime;
+    const active = wake && options.snowWake && wake.delta > -1 && wake.delta < life + .7;
+    const scale = active && Math.hypot(canvas.width,canvas.height) / 600 * wake.scaleFactor;
+    const power = active ? options.snowWake/100 * scale * Math.sqrt(wake.pace) : 0;
+    const alpha = ctx.globalAlpha;
+    ctx.fillStyle = mask ? "#ff0000" : "#f3fbff";
+    for (let layer=0; layer<bands.length; layer++) {
+      const near = layer >= 2;
+      const rate = heavy ? (near ? options.heavySnowNear/48 : options.heavySnowFar/30) :
+        (near ? 32/48 : 18/30);
+      const pool = snow.layers[layer];
+      const count = Math.round(pool.length*density);
+      for (let i=0; i<count; i++) {
+        const p = pool[i];
+        const speed = p.speed*rate;
+        const wave = time*p.sway + p.phase;
+        // Two moving fronts overlap locally. Each flake approaches the wind at its own rate.
+        p.x -= panX*p.depth;
+        p.y -= panY*p.depth;
+        const u = cx + p.x, v = cy + p.y;
+        const gust = Math.sin(u*.016 + v*.009 - time*1.55) +
+          .65*Math.sin(v*.032 - u*.011 - time*.93);
+        p.flow += (gust*wind - p.flow)*(1-Math.exp(-p.response*dt));
+        const drift = (slope + p.flow*1.55)*p.drag + p.amplitude*Math.sin(wave);
+        const lift = .18*Math.cos(wave*1.39) - p.flow*p.drag*.95;
+        // Integrate the extra velocity into the same path as natural snowfall.
+        // When the wake fades, flakes continue from their new positions.
+        if (rotor) downwash(p,bands[layer],rotor,time);
+        else if (power && dt) slipstream(p,bands[layer],wake,scale,power,life,dt);
+        else if (!power) p.wx = p.wy = 0;
+        const vx = speed*drift + p.wx, vy = speed*(1+lift) + p.wy;
+        p.x = wrap(p.x + dt*vx, canvas.width);
+        p.y = wrap(p.y + dt*vy, canvas.height);
+        const x = p.x + cx, y = p.y + cy;
+        const wash = p.wx || p.wy ? Math.hypot(p.wx,p.wy) : 0;
+        p.roll += dt*p.spin*wash*.014;
+        const turn = time*p.spin + p.phase + p.roll;
+        const face = Math.abs(Math.cos(turn));
+        const r = p.radius*(.86 + .14*face);
+        ctx.globalAlpha = p.opacity*(.56 + .44*face);
+        if (layer === 3) {
+          const h = r*(.65 + .35*face);
+          ctx.drawImage(softDisc(mask), x-r, y-h, 2*r, 2*h);
+        } else {
+          ctx.beginPath();
+          if (wash > 50) {
+            const stretch = Math.min(2.4,(wash-50)*.007);
+            ctx.ellipse(x,y,r+stretch,r*(near ? .42+.52*face : 1),Math.atan2(vy,vx),0,Math.PI*2);
+          } else if (near) ctx.ellipse(x,y,r,r*(.42+.52*face),turn*.6,0,Math.PI*2);
+          else ctx.arc(x,y,r,0,Math.PI*2);
+          ctx.fill();
+        }
+      }
+    }
+    ctx.globalAlpha = alpha;
+  }
   function ripple(x, y, age, size) {
     c.strokeStyle = "rgba(255,0,0," + (.48 * (1 - age)) + ")";
     c.lineWidth = .85;
@@ -103,7 +271,7 @@ window.createPortWeather = function createPortWeather() {
     }
   }
 
-  function draw(cx, cy, player, buildings, actors, uniforms) {
+  function draw(cx, cy, player, buildings, actors, uniforms, wake) {
     const t = now(), s = options;
     if (t >= next) strike();
     const [rain, ambient] = presets[mode];
@@ -118,9 +286,10 @@ window.createPortWeather = function createPortWeather() {
     light *= s.boltLight / 100;
     const amount = rain * s.rainAmount / 100;
     uniforms.set([ambient, Math.min(1, amount) * s.wetGloss / 100, light, t % 1024]);
-    // Clear once when the last rain or flash disappears. Climate still advances.
-    if (dryMask && !amount && !light) return false;
-    dryMask = !amount && !light;
+    // Snow needs the room exposure mask even when the flakes are disabled.
+    const dry = !amount && !light && !world.snow;
+    if (dryMask && dry) return false;
+    dryMask = dry;
     c.setTransform(1, 0, 0, 1, -cx, -cy);
     c.globalCompositeOperation = "source-over";
     c.fillStyle = "#000";
@@ -128,7 +297,8 @@ window.createPortWeather = function createPortWeather() {
     if (dryMask) { steps.length = 0; return true; }
     const visible = b => b.x < cx + canvas.width + 32 && b.x + b.w > cx - 32 &&
       b.y < cy + canvas.height + 32 && b.y + b.h > cy - 32;
-    const solids = world.covers.filter(visible);
+    if (world.snow) flakes(c, cx, cy, t, true, wake);
+    const solids = amount || light > 0 ? world.covers.filter(visible) : [];
     if (amount) {
       let wet = false;
       const scale = Math.sqrt(s.puddles / 12);
@@ -208,7 +378,8 @@ window.createPortWeather = function createPortWeather() {
     c.globalAlpha = 1;
     return true;
   }
-  return { canvas, configure, reset, draw, strike, roll,
+  return { canvas, configure, reset, draw, flakes, strike, roll,
+    get mode() { return mode; },
     get lastBolt() { return bolt; },
     get rainIntensity() { return options ? presets[mode][0] * options.rainAmount / 100 : 0; },
   };

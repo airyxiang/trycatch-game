@@ -2,18 +2,29 @@
 
 // Lines with a channel are radio takes. Field calls are audible only, never AI sound events.
 window.portVoiceLines = {
-  R01: ["主角 · 落地", "raven", "渡鸦一号已落地，开始行动。"],
-  R04: ["主角 · 受伤"],
-  R06: ["主角 · 求援", "raven", "毒蛇二号，你到底在哪？我正遭受猛烈攻击！"],
+  R01: ["Pointer · 落地", "raven", "Pointer 已落地，开始行动。"],
+  R04: ["Pointer · 受伤"],
+  R06: ["Pointer · 求援", "raven", "毒蛇二号，你到底在哪？我正遭受猛烈攻击！"],
+  S01: ["Stack · 警觉", "02", "有动静，他们起疑了。"],
+  H01: ["Heap · 警觉", "03", "小心，敌人警觉了。"],
+  S02: ["Stack · 搜索", "02", "他们开始搜查了，注意隐蔽。"],
+  H02: ["Heap · 搜索", "03", "敌人在找我们，压低身子。"],
+  S03: ["Stack · 高度警戒", "02", "他们动真格了，准备接敌！"],
+  H03: ["Heap · 高度警戒", "03", "敌军进入高度警戒，保持队形！"],
+  S04: ["Stack · 全面警报", "02", "该死，警报拉响了！"],
+  H04: ["Heap · 全面警报", "03", "全区域警报，我们有麻烦了！"],
+  S05: ["Stack · 休假", "02", "Heap，你说这次任务结束，咱们能休几天？"],
+  H05: ["Heap · 回应", "03", "先活过今天。"],
+  S06: ["Stack · 吐槽", "02", "……你这人真没劲。"],
   E01: ["敌军 · 调查"],
   E04: ["敌军 · 换弹"],
   E05: ["敌军 · 手雷警告"],
-  C01: ["指挥部 · 简报", "command", "渡鸦一号，这里是指挥部。拿到文件后撤离。"],
-  C05: ["指挥部 · 围攻", "command", "敌军正向你的位置集结。立即前往撤离点！"],
-  C06: ["指挥部 · 完成", "command", "干得漂亮，渡鸦一号。任务完成，带她回来。"],
-  V03: ["飞行员 · 接应", "flight", "渡鸦一号，这里是毒蛇二号。我们正在赶来，撑住。"],
+  C01: ["OOM 指挥部 · 简报", "command", "Pointer，这里是 OOM 指挥部。拿到文件后撤离。"],
+  C05: ["OOM 指挥部 · 围攻", "command", "敌军正向你的位置集结。立即前往撤离点！"],
+  C06: ["OOM 指挥部 · 完成", "command", "干得漂亮，Pointer。任务完成，带她回来。"],
+  V03: ["飞行员 · 接应", "flight", "Pointer，这里是毒蛇二号。我们正在赶来，撑住。"],
   V05: ["飞行员 · 催促登机"],
-  V06: ["飞行员 · 返航", "flight", "渡鸦一号已登机。我们正在返航。"],
+  V06: ["飞行员 · 返航", "flight", "Pointer 已登机。我们正在返航。"],
 };
 
 window.createPortVoices = function(ctx, master, buffers, load, settings, clear) {
@@ -55,7 +66,7 @@ window.createPortVoices = function(ctx, master, buffers, load, settings, clear) 
   reset();
 
   function level(id, s) {
-    return s.voicesEnabled ? s.voiceVolume * s[roles[id[0]]] / 10000 : 0;
+    return s.voicesEnabled ? s.voiceVolume * (s[roles[id[0]]] ?? 100) / 10000 : 0;
   }
   function position(track, player, s) {
     const { actor, gain, pan, filter, id } = track;
@@ -111,6 +122,16 @@ window.createPortVoices = function(ctx, master, buffers, load, settings, clear) 
     once.add(id);
     if (level(id, settings())) queue.push({ id });
   }
+  // Squad calls can recur. The dialogue system owns their captions and waits for this slot.
+  function playSquad(id) {
+    if (!level(id, settings()) || failed.has(id) || !ready[id]) return 0;
+    if (queue.length || tracks.has("radio") || !play("radio", id)) return null;
+    duck(settings().voiceDuck / 100);
+    return buffers.get(id).duration;
+  }
+  function stopSquad(id) {
+    if (tracks.get("radio")?.id === id) stop("radio");
+  }
   function hit(time, hpPercent, underFire) {
     const s = settings();
     if (underFire && !once.has("R06")) return send("R06");
@@ -145,16 +166,16 @@ window.createPortVoices = function(ctx, master, buffers, load, settings, clear) 
       return;
     }
     if (ctx.state !== "running") return;
-    if (state.win && !once.has("V06")) {
+    if (state.win && !once.has("C06")) {
       for (const slot of tracks.keys()) stop(slot);
       queue.length = 0;
-      send("V06");
+      if (!ex?.road && !ex?.sled) send("V06");
       send("C06");
     } else if (!state.gameOver) {
       if (!villaMode) send("C01");
-      if (!view.introducing || view.arrival?.walk === 1) send("R01");
-      if (ex) send("C05");
-      if (ex?.phase === "landed" && !once.has("V05")) {
+      if (!view.introducing || (!villaMode && view.arrival?.walk === 1)) send("R01");
+      if (ex && !villaMode) send("C05");
+      if (ex?.phase === "landed" && !ex.road && !once.has("V05")) {
         if (!once.has("landed")) {
           once.add("landed");
           stopIfStale();
@@ -184,6 +205,6 @@ window.createPortVoices = function(ctx, master, buffers, load, settings, clear) 
     for (let i = queue.length - 1; i >= 0; i--)
       if (["R06", "V03"].includes(queue[i].id)) queue.splice(i, 1);
   }
-  return { ambience, sync, reset, hit, enemy, send, listen, stopPreview,
+  return { ambience, sync, reset, hit, enemy, send, playSquad, stopSquad, listen, stopPreview, cancelPickup:stopIfStale,
     get pendingRadio() { return queue.length > 0 || tracks.has("radio"); } };
 };

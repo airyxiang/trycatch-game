@@ -25,7 +25,9 @@ window.createPortAmbience = function createPortAmbience(ctx, master, buffers, lo
       source.loopStart = 2.1;
       source.loopEnd = 7.05;
     }
-    source.connect(level);
+    const pan = name === "transport" && ctx.createStereoPanner?.();
+    if (pan) { source.connect(pan); pan.connect(level); }
+    else source.connect(level);
     level.connect(master);
     level.gain.value = 0;
     level.gain.setTargetAtTime(gain, start, name.startsWith("thunder") ? .008 : .12);
@@ -34,7 +36,7 @@ window.createPortAmbience = function createPortAmbience(ctx, master, buffers, lo
       level.gain.setTargetAtTime(0, start + duration, .09);
       source.stop(start + duration + .45);
     }
-    return { source, level, gain, name };
+    return { source, level, gain, name, pan };
   }
 
   function stop(track) {
@@ -62,9 +64,9 @@ window.createPortAmbience = function createPortAmbience(ctx, master, buffers, lo
     }
   }
 
-  function sync(active, view, ex, player, flight, weather, s, buildings) {
+  function sync(active, view, ex, player, flight, weather, s, buildings, team) {
     if (missionView !== view || !active) {
-      for (const key of tracks.keys()) remove(key);
+      for (const key of tracks.keys()) if(key!=="flyover") remove(key);
       missionView = view;
       lastBolt = weather?.lastBolt;
       if (!active) return;
@@ -96,8 +98,12 @@ window.createPortAmbience = function createPortAmbience(ctx, master, buffers, lo
     }
     let rotor = 0;
     if (view.introducing) rotor = view.arrival.light;
-    else if (view.flying) rotor = 1 - view.follow;
-    else if (ex && (ex.phase === "approach" || ex.phase === "landed")) {
+    else if (team?.vip.hp>0 && (team.engine?.air || team.phase==="lift")) {
+      const p=team.vehicle ? team.vip : team.plan.helicopter;
+      rotor=Math.max(0,1-Math.hypot(p.x-player.x,p.y-player.y)/650)*(team.engine?.power??1);
+    }
+    else if (view.flying && !ex?.road && !ex?.sled) rotor = 1 - view.follow;
+    else if (ex && !ex.road && (ex.phase === "approach" || ex.phase === "landed")) {
       const range = Math.hypot(ex.x - player.x, ex.y - player.y);
       rotor = Math.max(0, 1 - range / 650) * (ex.phase === "landed" ? 1 : .18 + .82 * (ex.approach || 0));
     }
@@ -107,8 +113,22 @@ window.createPortAmbience = function createPortAmbience(ctx, master, buffers, lo
       currentFlight = flight;
     }
     const pass = flight?.pass;
-    const level = pass && pass.age < 10 ? Math.max(0, 1 - Math.hypot(pass.x - player.x, pass.y - player.y) / 1200) : 0;
-    sustain("transport", level * volume("transport", s), pass?.age);
+    transport("transport",pass,s);
+  }
+
+  function transport(key,pass,s) {
+    if (!pass || pass.gain<.015 || !s.transportVolume) return remove(key);
+    const gain=pass.gain*volume("transport",s);
+    let track=tracks.get(key);
+    if(!track) {
+      track=play("transport",gain,0,false,pass.offset-offsets.transport);
+      if(!track) return;
+      tracks.set(key,track);
+    }
+    const now=ctx.currentTime;
+    track.level.gain.setTargetAtTime(gain,now,.028);
+    track.pan?.pan.setTargetAtTime(pass.pan,now,.04);
+    track.source.playbackRate.setTargetAtTime(pass.rate,now,.045);
   }
 
   async function listen(name, s) {
@@ -117,5 +137,5 @@ window.createPortAmbience = function createPortAmbience(ctx, master, buffers, lo
     preview = play(name, volume(name, s), 0, false, 0, 4);
     return !!preview;
   }
-  return { sync, listen };
+  return { sync, listen, ready, previewPass: (pass,s) => transport("flyover",pass,s) };
 };

@@ -1,0 +1,49 @@
+{
+  "name": "game-hub-electron",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local game hub (FastAPI) wrapped by Electron for macOS.",
+  "main": "electron/main.js",
+  "scripts": {
+    "start": "electron .",
+    "dev": "electron .",
+    "dist:mac": "electron-builder --mac --dir",
+    "dmg:mac": "electron-builder --mac dmg"
+  },
+  "devDependencies": {
+    "electron": "^40.2.1",
+    "electron-builder": "^26.7.0"
+  },
+  "build": {
+    "appId": "local.game.hub",
+    "productName": "Game Hub",
+    "asar": false,
+    "files": [
+      "electron/**"
+    ],
+    "extraResources": [
+      {
+        "from": "webapp",
+        "to": "game/webapp"
+      },
+      {
+        "from": "resources",
+        "to": "game/resources"
+      },
+      {
+        "from": "kata-typing",
+        "to": "game/kata-typing"
+      },
+      {
+        "from": "requirements.txt",
+        "to": "game/requirements.txt"
+      }
+    ],
+    "mac": {
+      "target": [
+        "dmg"
+      ],
+      "category": "public.app-category.games"
+    }
+  }
+}

@@ -87,22 +87,37 @@ window.createPortProps = function createPortProps(world, settings, player, maxHp
     tactics.notice("运输机进场 · 查看无线电");
   }
 
+  function usable(item) {
+    if (item.kind === "healthBoxes") return player.hp < maxHp;
+    if (item.kind === "ammoBoxes") {
+      const gun = loadout.active;
+      return gun.reserve < window.portAmmoLimits[gun.definition.caliber];
+    }
+    return scan <= 0 && world.safes.some(s => !s.collected);
+  }
+
   function nearest() {
-    let best, range = settings.useRange;
+    let best, fallback, range = settings.useRange, fallbackRange = range;
     for (const item of items) {
       if (item.used || item.kind === "barrels") continue;
       const { x, y } = item;
       const d = Math.hypot(x - player.x, y - player.y);
       if (d <= range && clear(player.x, player.y, x, y) && !tactics.blocked(player.x, player.y, x, y)) {
+        if (!usable(item)) {
+          if (d <= fallbackRange) {
+            fallback = item;
+            fallbackRange = d;
+          }
+          continue;
+        }
         best = item;
         range = d;
       }
     }
-    return best;
+    return best ?? fallback;
   }
 
-  function use() {
-    const item = nearest();
+  function use(item = nearest()) {
     if (!item) return false;
     if (player.rollT > 0 || player.actionLockT > 0 || player.reloadT > 0 || loadout.switching) return true;
     if (item.kind === "terminals") {
@@ -129,15 +144,14 @@ window.createPortProps = function createPortProps(world, settings, player, maxHp
     } else {
       const ammo = item.kind === "ammoBoxes";
       const gun = loadout.active;
-      const refill = gun.auto ? settings.smgRefill : settings.pistolRefill;
-      const gain = ammo ? Math.min(gun.max - gun.reserve, refill) : Math.min(maxHp - player.hp, settings.boxHeal);
+      const refill = gun.definition.caliber === "9mm" ? settings.refill9mm : settings.refill762;
+      const gain = ammo ? loadout.replenish(gun.definition.caliber, refill) : Math.min(maxHp - player.hp, settings.boxHeal);
       if (gain <= 0) {
         tactics.notice(ammo ? "当前备弹已满" : "生命已满");
         return true;
       }
-      if (ammo) gun.reserve += gain;
-      else player.hp += gain;
-      tactics.notice((ammo ? "备弹 +" : "生命 +") + Math.ceil(gain));
+      if (!ammo) player.hp += gain;
+      tactics.notice((ammo ? gun.definition.caliber + " 备弹 +" : "生命 +") + Math.ceil(gain));
     }
     item.used = true;
     if (item === air) radio.send("supply", "空投物资已回收。");
@@ -184,8 +198,7 @@ window.createPortProps = function createPortProps(world, settings, player, maxHp
     c.restore();
   }
 
-  function prompt(c, cx, cy) {
-    const item = nearest();
+  function prompt(c, cx, cy, item = nearest()) {
     if (!item) return;
     c.save();
     c.translate(player.x - cx, player.y - cy < 40 ? player.y - cy + 30 : player.y - cy - 30);
@@ -278,5 +291,5 @@ window.createPortProps = function createPortProps(world, settings, player, maxHp
     }
   }
 
-  return { items, get flight() { return flight; }, get air() { return air; }, configure, use, draw, prompt, tick, drawIntel, detonate, ignite };
+  return { items, get flight() { return flight; }, get air() { return air; }, configure, nearest, usable, use, draw, prompt, tick, drawIntel, detonate, ignite };
 };

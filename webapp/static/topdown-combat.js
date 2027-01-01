@@ -1,5 +1,99 @@
 "use strict";
 
+// Player only. Integrate the distance curve rather than sampling speed per frame.
+window.portDodge = (() => {
+  function begin(p, dir, slide, s) {
+    const duration = slide ? s.slideDuration : s.rollDuration;
+    p.dodge = {slide, duration, x:dir.x, y:dir.y, distance:slide ? s.slideDistance : s.rollDistance,
+      cooldown:s.dodgeCooldown, trail:0};
+    p.rollT = duration;
+    p.invulnT = 0;
+    p.sprinting = false;
+    p.vx = dir.x*p.dodge.distance/duration;
+    p.vy = dir.y*p.dodge.distance/duration;
+  }
+
+  function move(p, dt, radius, collide, trail) {
+    const d = p.dodge;
+    const curve = t => d.slide ? t*(1.65-.65*t) : t*t*(3-2*t);
+    const remaining = Math.max(0,p.rollT-dt);
+    const travel = d.distance*(curve(1-remaining/d.duration)-curve(1-p.rollT/d.duration));
+    let x=p.x, y=p.y, blocked=false;
+    // Small steps stop at thin obstacles, even at the fastest debug settings.
+    for(let left=travel;left>1e-9;) {
+      const step=Math.min(radius*.45,left);
+      const next=collide(x,y,radius,d.x*step,d.y*step);
+      blocked=Math.hypot(next.x-x-d.x*step,next.y-y-d.y*step)>1e-5;
+      d.trail+=Math.hypot(next.x-x,next.y-y);
+      x=next.x; y=next.y;
+      if(d.trail >= (d.slide ? 6 : 17)) {
+        trail(x,y,d);
+        d.trail=0;
+      }
+      if(blocked) break;
+      left-=step;
+    }
+    p.vx=(x-p.x)/(dt||1);
+    p.vy=(y-p.y)/(dt||1);
+    if(blocked || remaining<1e-9) {
+      p.rollCd=Math.max(0,d.cooldown-Math.max(0,dt-p.rollT));
+      p.dodgeCdTotal=d.cooldown;
+      p.rollT=0;
+      p.dodge=null;
+    } else p.rollT=remaining;
+    return {x,y};
+  }
+
+  const odds=[0,15,35,55,70,75];
+  function evade(d,dx,dy,s) {
+    if(!d.slide) return s.rollEvade/100;
+    // Folding about 90 degrees treats head-on and following shots equally.
+    const angle=Math.atan2(Math.abs(dx*d.y-dy*d.x),Math.abs(dx*d.x+dy*d.y))*180/Math.PI;
+    if(angle<=s.slideCone) return 0;
+    const t=(angle-s.slideCone)*5/(90-s.slideCone);
+    const i=Math.min(4,Math.floor(t));
+    return (odds[i]+(odds[i+1]-odds[i])*(t-i))*s.slideEvade/7500;
+  }
+
+  // Both surfaces use the same track. The sweep always spans the full width.
+  function staminaBar(c,p,x,y,w,h,ratio,exhaust,time,showDodge) {
+    c.fillStyle = "#071414";
+    c.fillRect(x-0.5,y-0.5,w+1,h+1);
+    c.fillStyle = p.staminaExhaustT ? "#502529" : "#263c3c";
+    c.fillRect(x,y,w,h);
+    c.fillStyle = p.staminaExhaustT ? "#fc6b62" : ratio < .25 ? "#ff9057" : ratio === 1 ? "#60bb9b" : "#79efbd";
+    c.fillRect(x,y,w*(p.staminaExhaustT ? 1-p.staminaExhaustT/exhaust : ratio),h);
+    if (!showDodge) return;
+    const flash = Math.max(0,(p.dodgeFlashUntil ?? 0)-time);
+    if (flash) {
+      c.fillStyle = p.dodge || p.rollCd ? "#ffda70cc" : "#fff1a589";
+      c.fillRect(x,y,w,h);
+    }
+    if (p.dodge || !p.rollCd) return;
+    const edge = w*(1-p.rollCd/p.dodgeCdTotal);
+    c.save();
+    c.beginPath();
+    c.rect(x,y,edge,h);
+    c.clip();
+    c.fillStyle = "#ffc63455";
+    c.fillRect(x,y,edge,h);
+    if (h>2) {
+      c.lineWidth=2;
+      c.strokeStyle="#ffca53bc";
+      c.beginPath();
+      for (let i=edge;i>-h;i-=5) {
+        c.moveTo(x+i,y);
+        c.lineTo(x+i-h,y+h);
+      }
+      c.stroke();
+    }
+    c.restore();
+    c.fillStyle="#fff1ad";
+    c.fillRect(x+Math.min(edge,w-1),y-.5,h>2?2:1,h+1);
+  }
+  return {begin,move,evade,staminaBar};
+})();
+
 // World-space visual events use their own clock and random stream.
 window.createPortCombat = function createPortCombat(random, visible, onCaseLand, operator) {
   const firstBounce = 0.29;
@@ -26,18 +120,20 @@ window.createPortCombat = function createPortCombat(random, visible, onCaseLand,
     }
   }
 
-  function shoot(x, y, dx, dy, offset, auto) {
+  function shoot(x, y, dx, dy, offset, longGun) {
     const angle = Math.atan2(dy, dx);
-    add("shot", x + dx * offset, y + dy * offset, angle, 0.72, auto ? 1 : 0.78);
-    add("case", x + dx * 5, y + dy * 5, angle, 18, auto ? 1 : 0.8);
+    add("shot", x + dx * offset, y + dy * offset, angle, 0.72, longGun ? 1 : 0.78);
+    add("case", x + dx * 5, y + dy * 5, angle, 18, longGun ? 1 : 0.8);
   }
 
   function strike(x, y, cover) {
-    // Keep the visibility sample just outside the metal face.
+    // Keep the visibility sample just outside the struck face.
     const sides = [cover.x + cover.w - x, cover.y + cover.h - y, x - cover.x, y - cover.y];
     const angle = cover.kind === "tank" ? Math.atan2(y - cover.y - cover.h / 2, x - cover.x - cover.w / 2)
       : sides.indexOf(Math.min(...sides)) * Math.PI / 2;
-    add("metal", x + Math.cos(angle) * 0.9, y + Math.sin(angle) * 0.9, angle, 24);
+    const splinters = cover.prop && cover.kind === "wood";
+    add(splinters ? "wood" : "metal", x + Math.cos(angle) * 0.9, y + Math.sin(angle) * 0.9,
+      angle, splinters ? 1.2 : 24);
   }
 
   function glow(c, x, y, r, color) {
@@ -104,16 +200,14 @@ window.createPortCombat = function createPortCombat(random, visible, onCaseLand,
 
   function impact(c, e) {
     const t = e.age;
-    if (e.kind === "metal") {
-      c.fillStyle = "#c3ae91";
-      c.fillRect(-1.3, -1.45, 2, 2.9);
-      c.fillStyle = "#110f12";
-      c.fillRect(-1.3, -1, 1.7, 2);
-    }
+    c.fillStyle = "#c3ae91";
+    c.fillRect(-1.3, -1.45, 2, 2.9);
+    c.fillStyle = "#110f12";
+    c.fillRect(-1.3, -1, 1.7, 2);
     if (t >= 0.36) return;
     if (t < 0.11) {
       c.globalAlpha = 1 - t / 0.11;
-      glow(c, 0, 0, 12, e.kind === "block" ? "#a2eaffff" : "#ffbe54ff");
+      glow(c, 0, 0, 12, "#ffbe54ff");
     }
     for (let i = 0; i < 14; i++) {
       const p = t / (0.16 + 0.2 * Math.abs(Math.cos(i * 13 + e.seed)));
@@ -132,6 +226,24 @@ window.createPortCombat = function createPortCombat(random, visible, onCaseLand,
       }
       c.restore();
     }
+  }
+
+  function spray(c,e) {
+    const t=e.age/e.life;
+    c.fillStyle=e.kind==="powder" ? "#f4faff" : "#acdfee";
+    for(let i=0;i<12;i++) {
+      const speed=6+12*Math.abs(Math.sin(i*53+e.seed*7));
+      const arc=4*t*(1-t);
+      const y=(i%2?1:-1)*speed*(.18+t*.65)-arc*3;
+      c.globalAlpha=(1-t)*.82;
+      c.beginPath();
+      c.ellipse(speed*t,y,(1.15-.6*t)*e.size,.6,i*.7,0,2*Math.PI);
+      c.fill();
+    }
+    c.globalAlpha=(1-t)*.32;
+    c.strokeStyle="#dffbfa";
+    c.lineWidth=.6;
+    c.beginPath();c.ellipse(0,0,2+t*6,3+t*9,0,0,2*Math.PI);c.stroke();
   }
 
   function debris(c, e) {
@@ -194,7 +306,8 @@ window.createPortCombat = function createPortCombat(random, visible, onCaseLand,
         burst(c, e);
         const power = (1 - e.age / 0.12) * e.size;
         if (power > light[3]) light.set([x, y, 49 * e.size, power]);
-      } else if (e.kind === "metal" || e.kind === "block") impact(c, e);
+      } else if (e.kind === "metal") impact(c, e);
+      else if (e.kind==="splash" || e.kind==="powder") spray(c,e);
       else debris(c, e);
       c.restore();
     }
@@ -207,15 +320,18 @@ window.createPortCombat = function createPortCombat(random, visible, onCaseLand,
   // Project the curled body onto the movement axis. The boots pass over the
   // shoulders at the midpoint, then plant ahead of the body on recovery.
   function roll(c, p) {
-    const phase = Math.PI * (1 - p.rollT / 0.34);
-    c.rotate(Math.atan2(p.vy, p.vx) + Math.PI / 2);
-    c.rotate(-0.32 * Math.sin(phase));
-    const boots = 7 * Math.cos(phase);
+    const t=1-p.rollT/(p.dodge?.duration ?? .34);
+    const phase=Math.PI*Math.max(0,Math.min(1,(t-.09)/.82));
+    const curl=Math.sin(phase);
+    c.rotate(Math.atan2(p.vy,p.vx)+Math.PI/2);
+    c.translate(-1.5*curl,1.6*Math.sin(phase*2));
+    c.rotate(-.55*curl);
+    const boots=3*Math.cos(phase)+5*Math.sin(phase*2);
     const legs = () => {
-      for (const side of [-1, 1]) operator.leg(side, boots * 0.6 + 2, boots + side * 1.3);
+      for (const side of [-1, 1]) operator.leg(side,boots*.58+2-3*curl,boots+side*2,side*(3+curl),side*(3.6+curl));
     };
     if (phase < Math.PI / 2) legs();
-    const curl = Math.sin(phase);
+
     c.save();
     c.translate(0, -2 * Math.cos(phase));
     for (const side of [-1, 1]) {
@@ -224,13 +340,51 @@ window.createPortCombat = function createPortCombat(random, visible, onCaseLand,
       operator.glove(side * 2, y, side, wrist, "fist");
     }
     c.save();
-    c.scale(1, 1 - 0.28 * curl);
+    c.scale(1-.1*curl, 1 - 0.39 * curl);
     operator.torso();
     c.restore();
     c.translate(0, -2 * Math.cos(phase * 2));
     operator.head(curl);
     c.restore();
     if (phase >= Math.PI / 2) legs();
+  }
+
+  function slide(c,p) {
+    const d=p.dodge, t=1-p.rollT/d.duration;
+    const extension=Math.min(1,t/.24,(1-t)/.22);
+    c.save();
+    c.rotate(Math.atan2(d.y,d.x)+Math.PI/2);
+    c.translate(0,-1.7*extension);
+    operator.leg(-1,-1.3-5.2*extension,-.85-12*extension,-3-1.7*extension,-3.6,-.2*extension);
+    operator.leg(1,1.5-7.5*extension,3.6-4*extension,3+2.7*extension,3.6+4.8*extension,.8*extension);
+    c.restore();
+
+  }
+
+  function throwPose(c, m, t, base) {
+    const sweep = m.kind === "sweep", hip = m.kind === "hipThrow";
+    const pull = m.kind === "pull", trip = m.kind === "trip";
+    const side = m.side;
+    const grip = Math.sin(Math.PI * Math.min(1, t / .9)) ** 2;
+    const turn = Math.sin(Math.PI * Math.max(0, Math.min(1, (t - .23) / .65)));
+    const hook = Math.sin(Math.PI * Math.min(1, t / .78)) ** 2;
+    const arc = Math.sin(2 * Math.PI * Math.min(1, t / .9)) * hook;
+    // Plant the support foot and sweep across the ankles or hook behind a heel.
+    operator.leg(-side, 1 - 3 * grip, 4, -side * (3 + 2 * grip));
+    const foot = sweep ? 1 - (m.distance - 1) * hook : trip ? 2 - m.distance * hook : 1 - 6 * grip;
+    operator.leg(side, foot * .52 - 2 * hook, foot,
+      side * (3 + (sweep ? 13 * arc : trip ? -6 * hook : 2 * grip)),
+      side * (3 + 3 * hook), side * (sweep ? arc : trip ? -.9 * hook : 0));
+    // A hip throw pivots through the target. A pull brings both hands back to the chest.
+    c.translate(side * (hip ? 4 : 1) * turn, -grip * (m.distance - 10) + (pull ? 4 * turn : 0));
+    c.rotate(side * (hip ? 1.55 * turn : sweep ? -.65 * arc : trip ? -.48 * turn : .22 * turn));
+    const reach = Math.min(1, t / .3, (1 - t) / .4);
+    const hands = -4 - reach * (sweep ? 4 : 8) + (pull ? 8 * turn : trip ? 3 * turn : 0);
+    const across = side * turn * (hip ? -7 : trip ? 4 : 1);
+    Object.assign(base, {
+      unarmed: true, leftX: -5 + 2 * reach + across, rightX: 5 - 2 * reach + across,
+      leftY: hands - side * grip * 2, rightY: hands + side * grip * 2,
+    });
   }
 
   function pose(c, p, gun, base) {
@@ -240,13 +394,14 @@ window.createPortCombat = function createPortCombat(random, visible, onCaseLand,
     const reach = Math.sin(Math.PI * Math.min(1, progress * 1.55)) ** 2;
     c.rotate((melee ? melee.angle : p.angle) + Math.PI / 2);
     if (p.hitT > 0) c.translate(0, 1.8 * Math.sin(p.hitT / 0.18 * Math.PI));
+    if (melee?.move) return throwPose(c, melee, progress, base);
     if (melee?.kind === "kick") {
       operator.leg(-1, 2, 6);
       operator.leg(1, -4 - 5 * reach, 2 - 18 * reach);
       c.translate(0, 1.5 * reach);
     }
     if (!melee && p.shootT > 0) {
-      const kick = (gun.auto ? 1.9 : 2.6) * (p.shootT / 0.08) ** 2;
+      const kick = gun.definition.kick * (p.shootT / 0.08) ** 2;
       base.y += kick;
       base.rightY += kick;
       base.leftY += kick;
@@ -267,15 +422,15 @@ window.createPortCombat = function createPortCombat(random, visible, onCaseLand,
       });
       return;
     }
-    if (p.sneaking && !p.aiming && !melee && !action && !p.blocking && p.interactIdx < 0) {
+    if (p.sneaking && !p.aiming && !melee && !action && p.interactIdx < 0) {
       Object.assign(base, { x: 3, y: -4, angle: -0.95, rightX: 3, rightY: -4, leftX: -3, leftY: -8 });
       return;
     }
-    if (melee || p.blocking || p.interactIdx >= 0 || action) {
+    if (melee || p.interactIdx >= 0 || action) {
       // Hold the weapon across the chest; free the support hand for an action.
       Object.assign(base, { x: 4, y: -4.5, angle: -1.28, rightX: 4, rightY: -4.5,
         leftX: -3, leftY: -6.5, magazine: 0, pouch: 0 });
-      base.support = p.blocking || melee ? "fist" : "open";
+      base.support = melee ? "fist" : "open";
       if (melee?.kind === "knife") {
         base.knife = true;
         base.rightX = 6 - 5 * reach;
@@ -287,10 +442,6 @@ window.createPortCombat = function createPortCombat(random, visible, onCaseLand,
         base.leftY = 2 - 14 * reach;
       } else if (p.interactIdx >= 0) {
         base.leftY = -9 + Math.sin(p.interactT * 15) * 1.4;
-      } else if (p.blocking) {
-        base.y -= 2;
-        base.rightY -= 2;
-        base.leftY -= 2;
       }
     }
   }
@@ -308,10 +459,12 @@ window.createPortCombat = function createPortCombat(random, visible, onCaseLand,
     c.restore();
   }
 
-  return { events, update, shoot, strike, draw, light, act, toss, roll, pose, blade,
+  return { events, update, shoot, strike, draw, light, act, toss, roll, slide, pose, blade,
+    trail(x,y,angle,wet,snow,sliding) {
+      add(snow?"powder":wet?"splash":"dust",x,y,angle,wet||snow ? .31 : .44,sliding ? .8 : 1.2);
+    },
     get kicking() { return action?.kind === "kick"; },
     hit(x, y, angle) { add("hit", x, y, angle, 12); },
-    block(x, y, angle) { add("block", x, y, angle, 0.36); },
     dust(x, y, angle) { add("dust", x, y, angle, 0.5); },
   };
 };

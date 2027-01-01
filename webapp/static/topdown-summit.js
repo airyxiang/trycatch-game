@@ -14,7 +14,7 @@ window.villaSummit = (() => {
     return Math.min(a, b) - t * t / (4 * k);
   }
 
-  function create(seed, settings, points, roads) {
+  function create(seed, settings, points, roads, pass) {
     const rng = generator(seed ^ 0x683acd17);
     const margin = settings.summitMargin ?? 150;
     const amplitude = settings.summitRelief ?? 85;
@@ -106,7 +106,7 @@ window.villaSummit = (() => {
       }
       return {x,y};
     }
-    return {grid, distance, constrain};
+    return {grid, distance, constrain, pass};
   }
 
   function canvas(size) {
@@ -117,7 +117,7 @@ window.villaSummit = (() => {
 
   // Periodic fractal texture. Independent channels provide cloud density,
   // folded rock strata and the roughness of the near rock faces.
-  let noiseTile;
+  let noiseTile, noisePixels;
   function noise() {
     if (noiseTile) return noiseTile;
     const n = 512, rand = generator(531904);
@@ -144,6 +144,7 @@ window.villaSummit = (() => {
         pixels.data[4*i+3]=255;
       }
     }
+    noisePixels=pixels.data;
     c.putImageData(pixels,0,0);
     return noiseTile;
   }
@@ -248,6 +249,8 @@ window.villaSummit = (() => {
     uniform vec4 rates;     // city, deep, middle, near
     uniform vec4 cityGrade; // saturation, contrast, brightness, aerial haze
     uniform vec4 layers;    // preview, urban scale, blur, wall detail
+    uniform float roadPan; // reveal the descent only after the round ends
+    uniform vec3 passRoad;  // bridge centre and lane half-width
     uniform vec2 lip;       // haze reach, collision guide
     float bank(vec2 p) {
       return dot(texture2D(summitField,p/2000.).rg,vec2(1020.,3.984375))-512.;
@@ -320,9 +323,7 @@ window.villaSummit = (() => {
       base = mix(base,cloud,clamp(middle,0.,1.));
       return mix(base,mix(shade,pale,.33+.66*high.r),close);
     }
-    vec3 summitColor(vec2 screen, vec2 p, vec3 land, float exposure, float actorAlpha) {
-      if (layers.x==1.) return urban(screen);
-      float d = bank(p);
+    vec3 rimColor(vec2 screen, vec2 p, vec3 land, float exposure, float actorAlpha, float d) {
       if (d > max(rock.y,lip.x)+3.) return land;
       vec3 n = hills(p/83.);
       float grain = hills(p/21.).b;
@@ -335,12 +336,39 @@ window.villaSummit = (() => {
       if (d > -3.) {
         float earth = (1.-smoothstep(0.,rock.y,d+(n.r-.5)*22.))*.83;
         vec3 rim = mix(vec3(.235,.216,.18),vec3(.70,.633,.48),n.b*.64+grain*.36);
+        rim = mix(rim,vec3(.71,.79,.85),snow*smoothstep(.29,.65,n.b*.75+grain*.25));
         float sunlit = 1.-smoothstep(.2,3.8,abs(edge-1.5));
         rim += sunlit*.26;
         color = mix(color,rim*exposure,earth*smoothstep(-2.,1.,edge)*(1.-actorAlpha));
         float wisps = hills((screen+camera*rates.w-sea.y*vec2(1.33,-.24))/(sea.x*1.85)).r;
         color += vec3(.63,.73,.81)*densities.w*smoothstep(.19,.75,wisps)
           * (1.-smoothstep(0.,max(lip.x,.1),abs(d)))*exposure*(1.-actorAlpha);
+      }
+      return color;
+    }
+
+    vec3 summitColor(vec2 screen, vec2 p, vec3 land, float exposure, float actorAlpha) {
+      if (layers.x==1.) return urban(screen);
+      float d = bank(p);
+      // Open the visual rim only. The collision overlay still shows the real bank.
+      vec2 q = p-passRoad.xy;
+      float lateral = abs(q.x)-passRoad.z-.18*q.y;
+      float opening = smoothstep(26.,100.,q.y)*(1.-smoothstep(38.,146.,lateral));
+      vec3 color = land;
+      if (opening<1.) color = mix(rimColor(screen,p,land,exposure,actorAlpha,d),land,opening);
+      if (opening>0. && q.y>58. && layers.x==0. && dot(densities.xyz,vec3(1.))>0.) {
+        // The plume is anchored to the road. Its two decks shear across it
+        // at different speeds, independent of player and camera rotation.
+        vec2 uv = (p-vec2(sea.y*1.24,-sea.y*.18))/vec2(331.,212.);
+        vec3 low = hills(uv);
+        vec3 wisp = hills((p-vec2(sea.y*2.15,sea.y*.33))/vec2(158.,81.)+.16*low.rb);
+        float roll = (low.r-.5)*78.+(wisp.r-.5)*42.;
+        float depth = smoothstep(61.,232.,q.y+roll+max(0.,lateral)*.48);
+        float fog = max(depth,smoothstep(164.,246.,q.y))*smoothstep(58.,96.,q.y);
+        float light = clamp(.68*low.r+.32*wisp.r+.15*(wisp.b-.5),0.,1.);
+        vec3 mist = mix(vec3(.46,.57,.69),vec3(.94,.97,1.),light);
+        mist *= mix(.4+.6*exposure,1.,smoothstep(75.,202.,q.y));
+        color = mix(color,mist,opening*fog*(1.-actorAlpha));
       }
       if (lip.y>.5) color = mix(color,vec3(1.,.29,.065),1.-smoothstep(.6,1.6,abs(d)));
       return color;
@@ -350,7 +378,7 @@ window.villaSummit = (() => {
   function uniforms() {
     const summitNoise = PIXI.Texture.from(noise()), cityMap = PIXI.Texture.from(city());
     for (const tex of [summitNoise,cityMap]) tex.baseTexture.wrapMode = PIXI.WRAP_MODES.REPEAT;
-    const u = {summitNoise,cityMap,lip:new Float32Array(2)};
+    const u = {summitNoise,cityMap,roadPan:0,passRoad:new Float32Array(3),lip:new Float32Array(2)};
     for (const name of ["rock","sea","densities","rates","cityGrade","layers"]) u[name]=new Float32Array(4);
     return u;
   }
@@ -371,6 +399,65 @@ window.villaSummit = (() => {
     u.lip.set([s.mistReach,Number(s.showCliff)]);
     if (enabled) u.densities.set([s.deepCloud/100,s.midCloud/100,s.nearCloud/100,s.landHaze/100]);
     else u.densities.fill(0);
+  }
+
+  const smooth=(lo,hi,t)=>{
+    const f=clamp((t-lo)/(hi-lo),0,1);
+    return f*f*(3-2*f);
+  };
+
+  // Bodies and lamps are composited above the terrain. Sample the same
+  // world-space plume as summitColor without reading the framebuffer.
+  const cloudsOn=s=>s.cloudSea!==false && (!s.summitPreview || s.summitPreview===previews[0]) &&
+    (s.deepCloud!==0 || s.midCloud!==0 || s.nearCloud!==0);
+  function plume(v,lateral,low,wisp) {
+    const roll=(low-.5)*78+(wisp-.5)*42;
+    const depth=smooth(61,232,v+roll+Math.max(0,lateral)*.48);
+    return Math.max(depth,smooth(164,246,v))*smooth(58,96,v);
+  }
+  function roadMist(pass,s,time,x,y) {
+    const v=y-pass.y;
+    if(v<=58 || !cloudsOn(s)) return 0;
+    const t=drift(time,s);
+    const sample=(u,v,k=0)=>noisePixels ?
+      noisePixels[4*((Math.floor(u*512)&511)+512*(Math.floor(v*512)&511))+k]/255 : .5;
+    const u=(x-t*1.24)/331, w=(y+t*.18)/212;
+    const low=sample(u,w);
+    const wisp=sample((x-t*2.15)/158+.16*low,(y-t*.33)/81+.16*sample(u,w,2));
+    return smooth(26,100,v)*plume(v,0,low,wisp);
+  }
+
+  // Compose a translucent layer over the ground for the chart and Canvas.
+  // Restrict CPU sampling to the visible part of the southern mountain pass.
+  function passMist(data,w,h,x,y,step,summit,s,tex,time) {
+    const pass=summit.pass;
+    if(!pass || y+h*step<pass.y+26 || Math.abs(x+w*step/2-pass.x)>w*step/2+245) return;
+    const sample=(u,v,k=0)=>tex[4*((Math.floor(u*512)&511)+512*(Math.floor(v*512)&511))+k]/255;
+    const clouds=cloudsOn(s);
+    const left=Math.max(0,Math.floor((pass.x-245-x)/step)), right=Math.min(w,(pass.x+245-x)/step);
+    for(let j=Math.max(0,Math.floor((pass.y+26-y)/step));j<h;j++) {
+      const py=y+j*step, v=py-pass.y;
+      for(let i=left;i<right;i++) {
+        const px=x+i*step, lateral=Math.abs(px-pass.x)-pass.width/2-.18*v;
+        const opening=smooth(26,100,v)*(1-smooth(38,146,lateral));
+        if(!opening) continue;
+        const index=4*(j*w+i);
+        if(s.showCliff && Math.abs(summit.distance(px,py))<(step===2?1.8:1)) continue;
+        const wall=data[index+3]/255*(1-opening);
+        if(!clouds || v<=58) { data[index+3]=255*wall;continue; }
+        const low=sample((px-time*1.24)/331,(py+time*.18)/212);
+        const wisp=sample((px-time*2.15)/158+.16*low,(py-time*.33)/81+.16*low);
+        const fog=opening*plume(v,lateral,low,wisp);
+        const alpha=fog+wall*(1-fog);
+        if(alpha) {
+          const light=.68*low+.32*wisp;
+          data[index]=mix(data[index],117+122*light,fog/alpha);
+          data[index+1]=mix(data[index+1],145+102*light,fog/alpha);
+          data[index+2]=mix(data[index+2],176+79*light,fog/alpha);
+        }
+        data[index+3]=255*alpha;
+      }
+    }
   }
 
   // The F2 chart and the Canvas renderer share the same edge raster.
@@ -395,6 +482,7 @@ window.villaSummit = (() => {
       image.data[i*4+2]=mix(l*.84,cloud,air);
       image.data[i*4+3]=255;
     }
+    passMist(image.data,N,N,1,1,2,summit,s,tex,0);
     c.putImageData(image,0,0);
     return tile;
   }
@@ -404,11 +492,6 @@ window.villaSummit = (() => {
     const air=canvas(1), a=air.getContext("2d",{willReadFrequently:true});
     const tex=noise().getContext("2d").getImageData(0,0,512,512).data;
     const sample=(u,v,k=0)=>tex[4*((Math.floor(u*512)&511)+512*(Math.floor(v*512)&511))+k]/255;
-    const drift=driftClock();
-    const smooth=(lo,hi,t)=>{
-      const f=clamp((t-lo)/(hi-lo),0,1);
-      return f*f*(3-2*f);
-    };
     return (c,x,y,w,h,time,s) => {
       const t=drift(time,s), mode=previews.indexOf(s.summitPreview);
       if (air.width!==w || air.height!==h) { air.width=w; air.height=h; }
@@ -456,10 +539,11 @@ window.villaSummit = (() => {
         const tone=110+mid*110+near*25;
         for (let j=0;j<3;j++) data[i+j]=mix(data[i+j],tone+j*14,opacity);
       }
+      passMist(data,w,h,x,y,1,summit,s,tex,t);
       a.putImageData(img,0,0);
       c.drawImage(air,0,0);
     };
   }
-  return {create,field,shader,uniforms,update,fallback,
+  return {create,field,shader,uniforms,update,fallback,roadMist,
     overview(c,m,s={}) { c.drawImage(raster(m.summit,s),0,0,SIZE,SIZE); }};
 })();

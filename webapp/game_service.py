@@ -1,16 +1,18 @@
 from __future__ import annotations
 
-import secrets
 import random
+import secrets
 
 from fastapi import HTTPException, status
 
 from game.models import Ammo, BulletType, GameConfig, PlayerState, PlayerView, RPS, TurnContext
+from game.rules import resolve_defense
 from game.strategies import RandomStrategy
 from webapp.schemas import (
     EventModel,
     Phase,
     PlayerStateModel,
+    PublicEventModel,
     PublicPlayerModel,
     SessionModel,
     StateResponse,
@@ -63,13 +65,16 @@ def _rps_beats(a: RPS, b: RPS) -> bool:
     }
 
 
-def _player_view(model: PlayerStateModel) -> PlayerView:
+def _player_view(model: PlayerStateModel, *, private: bool = True) -> PlayerView:
     return PlayerView(
         name=model.name,
         hp=model.hp,
         dodges_left=model.dodges_left,
         live_bullets=model.live_bullets,
         blank_bullets=model.blank_bullets,
+        hidden_bullets=tuple(model.hidden_bullets) if private else (),
+        hidden_count=len(model.hidden_bullets),
+        dodge_streak=model.dodge_streak,
     )
 
 
@@ -80,8 +85,8 @@ def _turn_context(session: SessionModel) -> TurnContext:
     defender = session.players[1 - session.attacker_index]
     return TurnContext(
         turn_index=session.turn_index,
-        attacker=_player_view(attacker),
-        defender=_player_view(defender),
+        attacker=_player_view(attacker, private=session.attacker_index != session.human_index),
+        defender=_player_view(defender, private=session.attacker_index == session.human_index),
     )
 
 
@@ -164,6 +169,8 @@ def _event_from_models(
     bullet_type: BulletType,
     defender_dodged: bool,
     hit: bool,
+    rewarded: bool,
+    bonus: bool,
 ) -> EventModel:
     attacker = session.players[session.attacker_index or 0]
     defender = session.players[1 - (session.attacker_index or 0)]
@@ -181,6 +188,9 @@ def _event_from_models(
         defender_live_after=defender.live_bullets,
         defender_blank_after=defender.blank_bullets,
         defender_dodges_left_after=defender.dodges_left,
+        defender_dodge_streak_after=defender.dodge_streak,
+        hidden_bullet_awarded=rewarded,
+        dodge_bonus=bonus,
     )
 
 
@@ -204,14 +214,19 @@ def resolve_rps(session: SessionModel, *, human_choice: RPS) -> tuple[RPS, int]:
     return ai_choice, first_attacker_index
 
 
-def resolve_action(session: SessionModel, *, bullet_type: BulletType | None, dodge: bool | None) -> None:
+def resolve_action(
+    session: SessionModel, *, bullet_type: BulletType | None, dodge: bool | None,
+    hidden_index: int | None = None,
+) -> None:
+    if hidden_index is not None and bullet_type is not BulletType.HIDDEN:
+        raise HTTPException(status_code=422, detail="hidden_index requires a hidden bullet.")
     if session.phase is Phase.AWAITING_HUMAN_BULLET:
         if bullet_type is None or dodge is not None:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail="Provide bullet_type only.",
             )
-        _resolve_turn_human_attacks(session, bullet_type=bullet_type)
+        _resolve_turn_human_attacks(session, bullet_type=bullet_type, hidden_index=hidden_index or 0)
         _prepare_turn_phase(session)
         return
 
@@ -228,16 +243,56 @@ def resolve_action(session: SessionModel, *, bullet_type: BulletType | None, dod
     raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Not awaiting an action.")
 
 
-def _resolve_turn_human_attacks(session: SessionModel, *, bullet_type: BulletType) -> None:
+def _validate_shot(player: PlayerStateModel, source: BulletType, hidden_index: int) -> None:
+    available = (
+        player.live_bullets > 0 if source is BulletType.LIVE else
+        player.blank_bullets > 0 if source is BulletType.BLANK else
+        0 <= hidden_index < len(player.hidden_bullets)
+    )
+    if not available:
+        raise HTTPException(status_code=409, detail="Selected bullet is unavailable.")
+
+
+def _fire_shot(player: PlayerStateModel, source: BulletType, hidden_index: int) -> BulletType:
+    if source is BulletType.HIDDEN:
+        return player.hidden_bullets.pop(hidden_index)
+    if source is BulletType.LIVE:
+        player.live_bullets -= 1
+    else:
+        player.blank_bullets -= 1
+    return source
+
+
+def _apply_defense(
+    session: SessionModel, defender: PlayerStateModel, *, bullet_type: BulletType, dodged: bool
+) -> tuple[bool, bool, bool]:
+    config = GameConfig()
+    player = PlayerState(
+        name=defender.name, hp=defender.hp, dodges_left=defender.dodges_left,
+        ammo=Ammo(
+            live=defender.live_bullets, blank=defender.blank_bullets,
+            max_total=config.max_total_bullets, max_live=config.max_live_bullets,
+            max_blank=config.max_blank_bullets, hidden=list(defender.hidden_bullets),
+        ),
+        dodge_streak=defender.dodge_streak,
+    )
+    result = resolve_defense(player, bullet_type=bullet_type, dodged=dodged, rng=_next_rng(session))
+    defender.hp = player.hp
+    defender.dodges_left = player.dodges_left
+    defender.dodge_streak = player.dodge_streak
+    defender.hidden_bullets = player.ammo.hidden
+    return result
+
+
+def _resolve_turn_human_attacks(
+    session: SessionModel, *, bullet_type: BulletType, hidden_index: int = 0
+) -> None:
     if session.attacker_index != session.human_index:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Not your attack turn.")
 
     attacker = session.players[session.attacker_index]
     defender = session.players[1 - session.attacker_index]
-    if bullet_type is BulletType.LIVE and attacker.live_bullets <= 0:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="No live bullets left.")
-    if bullet_type is BulletType.BLANK and attacker.blank_bullets <= 0:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="No blank bullets left.")
+    _validate_shot(attacker, bullet_type, hidden_index)
 
     context = _turn_context(session)
     defender_dodged = _ai_strategy(session).choose_dodge(context=context)
@@ -247,25 +302,10 @@ def _resolve_turn_human_attacks(session: SessionModel, *, bullet_type: BulletTyp
             detail="AI attempted to dodge with 0 dodges left.",
         )
 
-    if bullet_type is BulletType.LIVE:
-        attacker.live_bullets -= 1
-    else:
-        attacker.blank_bullets -= 1
-
-    hit = False
-    if defender_dodged:
-        defender.dodges_left -= 1
-        if bullet_type is BulletType.LIVE:
-            config = GameConfig()
-            if (
-                defender.live_bullets < config.max_live_bullets
-                and defender.total_bullets < config.max_total_bullets
-            ):
-                defender.live_bullets += 1
-    else:
-        if bullet_type is BulletType.LIVE:
-            defender.hp -= 1
-            hit = True
+    bullet_type = _fire_shot(attacker, bullet_type, hidden_index)
+    hit, rewarded, bonus = _apply_defense(
+        session, defender, bullet_type=bullet_type, dodged=defender_dodged
+    )
 
     session.events.append(
         _event_from_models(
@@ -273,6 +313,8 @@ def _resolve_turn_human_attacks(session: SessionModel, *, bullet_type: BulletTyp
             bullet_type=bullet_type,
             defender_dodged=defender_dodged,
             hit=hit,
+            rewarded=rewarded,
+            bonus=bonus,
         )
     )
     session.attacker_index = 1 - session.attacker_index
@@ -290,33 +332,15 @@ def _resolve_turn_ai_attacks(session: SessionModel, *, defender_dodged: bool) ->
     defender = session.players[1 - session.attacker_index]
 
     bullet_type = session.pending_ai_bullet
-    if bullet_type is BulletType.LIVE and attacker.live_bullets <= 0:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="AI has no live bullets.")
-    if bullet_type is BulletType.BLANK and attacker.blank_bullets <= 0:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="AI has no blank bullets.")
+    _validate_shot(attacker, bullet_type, 0)
 
     if defender_dodged and defender.dodges_left <= 0:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="No dodges left.")
 
-    if bullet_type is BulletType.LIVE:
-        attacker.live_bullets -= 1
-    else:
-        attacker.blank_bullets -= 1
-
-    hit = False
-    if defender_dodged:
-        defender.dodges_left -= 1
-        if bullet_type is BulletType.LIVE:
-            config = GameConfig()
-            if (
-                defender.live_bullets < config.max_live_bullets
-                and defender.total_bullets < config.max_total_bullets
-            ):
-                defender.live_bullets += 1
-    else:
-        if bullet_type is BulletType.LIVE:
-            defender.hp -= 1
-            hit = True
+    bullet_type = _fire_shot(attacker, bullet_type, 0)
+    hit, rewarded, bonus = _apply_defense(
+        session, defender, bullet_type=bullet_type, dodged=defender_dodged
+    )
 
     session.events.append(
         _event_from_models(
@@ -324,6 +348,8 @@ def _resolve_turn_ai_attacks(session: SessionModel, *, defender_dodged: bool) ->
             bullet_type=bullet_type,
             defender_dodged=defender_dodged,
             hit=hit,
+            rewarded=rewarded,
+            bonus=bonus,
         )
     )
     session.attacker_index = 1 - session.attacker_index
@@ -341,6 +367,10 @@ def to_state_response(session: SessionModel) -> StateResponse:
         hp=opp.hp,
         dodges_left=opp.dodges_left,
         total_bullets=opp.total_bullets,
+        live_bullets=opp.live_bullets,
+        blank_bullets=opp.blank_bullets,
+        hidden_bullets=["?"] * len(opp.hidden_bullets),
+        dodge_streak=opp.dodge_streak,
     )
 
     rps_prefix = ""
@@ -353,13 +383,15 @@ def to_state_response(session: SessionModel) -> StateResponse:
         else:
             message = "Choose rock / paper / scissors to decide who attacks first."
     elif session.phase is Phase.AWAITING_HUMAN_BULLET:
-        message = f"{rps_prefix}Your turn to attack: choose live or blank."
+        message = f"{rps_prefix}Your turn to attack: choose a known or hidden bullet."
     elif session.phase is Phase.AWAITING_HUMAN_DODGE:
         message = f"{rps_prefix}Your turn to defend: choose whether to dodge (bullet type is hidden)."
     else:
         message = "Game finished."
 
-    events = session.events[-20:]
+    events = [
+        PublicEventModel.model_validate(event.model_dump()) for event in session.events[-20:]
+    ]
     return StateResponse(
         game_id=session.game_id,
         phase=session.phase,

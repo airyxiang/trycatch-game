@@ -1,42 +1,144 @@
 "use strict";
 
-// Loaded only by the port preview. Ammunition belongs to each slot, cooldown to the player.
+// Each slot retains its parts. Each gun owns its magazine. Reserves belong to the round.
 window.createPortLoadout = function createPortLoadout(random, accessoryRandom, settings) {
-  const smg = { name: "SMG", auto: true, capacity: 30, ammo: 30, max: 120, reserve: 120, muzzle: 18, hip: 110, aimed: 135, settle: 0.7, precision: 0.6, drawTime: 0.55 };
-  const pistol = { name: "PISTOL", auto: false, capacity: 10, ammo: 10, max: 30, reserve: 30, muzzle: 11, hip: 85, aimed: 105, settle: 0.45, precision: 0.25, drawTime: 0.4 };
-  const slots = [smg, pistol];
-  const colors = { SMG: "#ffad50", PST: "#77baff", HP: "#61efa1", LASER: "#ff5059",
-    SUPPRESSOR: "#57e5cf", MAG: "#ffda6d", GRIP: "#bc9aff", OPTIC: "#7dd6ff" };
+  const catalog = window.portWeaponCatalog;
+  const parts = window.portAttachments;
+  const mountLabels = window.portMountLabels;
+  const mounts = Object.keys(mountLabels);
+  const fitted = { primary: {}, secondary: {} };
+  const reserves = new Map();
   const supplies = [];
   const notices = [];
-  let active = smg;
+  const colors = { SMG: "#ffad50", PST: "#77baff" };
+  const dropped = new WeakSet();
+  const ground = [];
+  const maxDrops = 48;
+  const lifetime = 90;
+  const ammoPickupOffset = 18;
+  const pickupRadius = 14;
   let drops = 0;
-  const names = { LASER: "激光", SUPPRESSOR: "消音", MAG: "扩容", GRIP: "握把", OPTIC: "红点" };
-  const kinds = Object.keys(names);
-  const dropped = new Set();
-  const fitted = new Set();
+  let swap = null;
+  let focus = 0;
 
-  function factor(kind, key) {
-    return fitted.has(kind) ? 1 - settings[key] / 100 : 1;
+  function createGun(definition) {
+    const { caliber } = definition;
+    return {
+      definition, name: definition.name, slot: definition.slot,
+      muzzle: definition.muzzle, hip: definition.hip, aimed: definition.aimed,
+      fullAuto: !!definition.modes.Auto, ammo: 0, bloom: 0, recoveryDelay: 0,
+      get reserve() { return reserves.get(caliber) ?? 0; },
+      set reserve(rounds) { reserves.set(caliber, Math.max(0, Math.min(rounds, window.portAmmoLimits[caliber]))); },
+    };
+  }
+
+  const chosen = catalog[settings.primaryWeapon];
+  const slots = [createGun(chosen?.slot === "primary" ? chosen : catalog.MP5), createGun(catalog.GLOCK17)];
+  let active = slots[0];
+  for (const gun of slots) {
+    // Shared calibers get the larger starting allowance, never the sum.
+    gun.reserve = Math.max(gun.reserve, gun.definition.startReserve);
+    for (const kind of gun.definition.parts) {
+      const mount = parts[kind].mount;
+      if (settings[gun.slot + mount] === kind) fitted[gun.slot][mount] = kind;
+    }
+    configureGun(gun);
+    gun.ammo = gun.capacity;
+  }
+
+  function replenish(caliber, amount) {
+    const gun = slots.find(g => g.definition.caliber === caliber);
+    if (!gun || !Number.isInteger(amount) || amount <= 0) return 0;
+    const before = gun.reserve;
+    gun.reserve += amount;
+    return gun.reserve - before;
+  }
+
+  function hasPart(kind, gun = active) {
+    return gun.definition.parts.includes(kind) && fitted[gun.slot][parts[kind].mount] === kind;
+  }
+
+  function factor(kind, key, gun = active) {
+    return hasPart(kind, gun) ? 1 - settings[key] / 100 : 1;
+  }
+
+  function configureGun(gun) {
+    const def = gun.definition;
+    const mode = gun.fullAuto ? "Auto" : "Single";
+    const base = def.modes[mode];
+    const value = (key, fallback) => settings[def.prefix + key] ?? fallback;
+    gun.rate = value("Rate", def.rate);
+    gun.damage = value("Damage", def.damage);
+    gun.drawTime = value("DrawTime", def.drawTime);
+    gun.reloadTime = value("ReloadTime", def.reloadTime) * factor("QUICKMAG", "quickMagReduction", gun);
+    // A live capacity change never creates or discards loaded rounds.
+    const extension = gun.slot === "primary" ? settings.smgMag : settings.pistolMag;
+    gun.capacity = def.capacity + (hasPart("MAG", gun) ? extension : 0);
+    gun.hipSpread = value(mode + "Hip", base.hip);
+    gun.precision = value(mode + "Aim", base.aim);
+    gun.settle = value(mode + "Settle", base.settle) * factor("OPTIC", "opticFocus", gun);
+    gun.drift = value(mode + "Drift", base.drift);
+    gun.bloomStep = value(mode + "Bloom", base.bloom);
+    if (gun.fullAuto) gun.bloomStep *= factor("COMPENSATOR", "compensatorReduction", gun);
+    gun.bloomLimit = value(mode + "Limit", base.limit);
+    gun.recoveryRate = value("RecoveryRate", def.recoveryRate ?? 0);
+    gun.recoveryTime = value("RecoveryDelay", def.recoveryDelay ?? 0);
   }
 
   function configure(next) {
     settings = next;
-    smg.rate = settings.smgRate ?? 6;
-    pistol.rate = settings.pistolRate ?? 2;
-    smg.damage = settings.smgDamage ?? 22;
-    pistol.damage = settings.pistolDamage ?? 22;
-    // Capacity changes never create rounds or discard an already loaded magazine.
-    smg.capacity = 30 + (fitted.has("MAG") ? settings.smgMag : 0);
-    pistol.capacity = 10 + (fitted.has("MAG") ? settings.pistolMag : 0);
-    smg.settle = 0.7 * factor("OPTIC", "opticFocus");
-    pistol.settle = 0.45 * factor("OPTIC", "opticFocus");
+    for (const gun of slots) configureGun(gun);
   }
-  configure(settings);
-  let swap = null;
-  let focus = 0;
+
+  // Exchange only the physical gun and loaded rounds. Incompatible parts stay
+  // in their mount and become effective again when the new model supports them.
+  function exchangeWeapon(item, player) {
+    const def = catalog[item.id];
+    if (!def || swap || player.reloadT > 0 || !Number.isInteger(item.ammo) || item.ammo < 0) return false;
+    const index = slots.findIndex(gun => gun.slot === def.slot);
+    if (index < 0) return false;
+    const previous = slots[index];
+    const next = createGun(def);
+    if (def.modes.Auto && def.modes.Single && item.fullAuto !== undefined) next.fullAuto = item.fullAuto;
+    configureGun(next);
+    next.ammo = item.ammo;
+    item.id = previous.definition.id;
+    item.ammo = previous.ammo;
+    item.fullAuto = previous.fullAuto;
+    slots[index] = next;
+    notices[0] = { kind: def.id, ttl: 1 };
+    if (previous === active) {
+      active = next;
+      focus = 0;
+    }
+    return true;
+  }
+
+  // An explicit exchange leaves the previous part in the same ground item.
+  function exchangePart(item) {
+    const kind = item.kind;
+    const index = supplies.indexOf(item);
+    if (index < 0 || swap || !active.definition.parts.includes(kind)) return false;
+    const mount = parts[kind].mount;
+    const previous = fitted[active.slot][mount];
+    if (previous === kind) return false;
+    fitted[active.slot][mount] = kind;
+    configureGun(active);
+    if (previous) {
+      item.kind = previous;
+    } else supplies.splice(index, 1);
+    notices[0] = { kind, ttl: 1 };
+    return true;
+  }
 
   function tick(dt, player, input) {
+    // Recover in simulation time, including during reloads and weapon swaps.
+    for (const gun of slots) {
+      if (!gun.bloom) continue;
+      const recovering = Math.max(0, dt - gun.recoveryDelay);
+      gun.recoveryDelay = Math.max(0, gun.recoveryDelay - dt);
+      gun.bloom = Math.max(0, gun.bloom - recovering * gun.recoveryRate);
+    }
     if (swap) {
       const remaining = (1 - swap.progress) * swap.to.drawTime;
       swap.progress = Math.min(1, swap.progress + dt / swap.to.drawTime);
@@ -50,12 +152,23 @@ window.createPortLoadout = function createPortLoadout(random, accessoryRandom, s
     if (focus > 1 - 1e-9) focus = 1;
   }
 
+  // Commit only after the projectile has captured its cone. Changing the
+  // selector cannot clear the dispersion left by an automatic burst.
+  function recordShot() {
+    if (active.bloom < active.bloomLimit) {
+      active.bloom = Math.min(active.bloomLimit, active.bloom + active.bloomStep);
+    }
+    active.recoveryDelay = active.recoveryTime;
+  }
+
   // The HUD and the shot both read the same half-angle in degrees.
-  function spread() {
-    const laser = fitted.has("LASER");
-    const wide = 8 * factor("LASER", "laserReduction") * (active.auto ? factor("GRIP", "gripSpread") : 1);
-    const narrow = Math.min(wide, laser ? (active.auto ? 0.42 : 0.18) : active.precision);
-    return narrow + (wide - narrow) * (1 - focus) ** 2;
+  function spread(sliding = false) {
+    const wide = (active.hipSpread + active.bloom) * factor("LASER", "laserReduction") *
+      factor("GRIP", "gripSpread");
+    const aimed = (active.precision + active.bloom) * (hasPart("LASER") ? active.definition.laserAimScale : 1);
+    const narrow = Math.min(wide, aimed);
+    const half = narrow + (wide - narrow) * (1 - focus) ** 2;
+    return sliding ? half * settings.slideSpread : half;
   }
 
   function swapPose(pose) {
@@ -74,7 +187,14 @@ window.createPortLoadout = function createPortLoadout(random, accessoryRandom, s
   }
 
   function select(index, player, input) {
-    if (swap || active === slots[index]) return;
+    if (swap) return;
+    if (active === slots[index]) {
+      if (active.definition.modes.Auto && active.definition.modes.Single) {
+        active.fullAuto = !active.fullAuto;
+        configureGun(active);
+      }
+      return;
+    }
     swap = { to: slots[index], progress: 0 };
     focus = 0;
     player.aiming = false;
@@ -104,172 +224,144 @@ window.createPortLoadout = function createPortLoadout(random, accessoryRandom, s
   }
 
   function trajectory(angle, speed, aimCenter = null) {
-    if (!active.auto) return null;
+    // Zero hip drift still uses the aimed cone and the same seeded shot roll.
+    if (active.drift == null) return null;
     const roll = random() * 2 - 1;
     // Interpolate between two headings inside the shot-time cone. Never
     // recompute the bound after the player turns, swaps or releases aim.
     const maxAngle = aimCenter === null
-      ? roll * Math.PI / 15 * factor("LASER", "laserReduction") * factor("GRIP", "gripDrift")
+      ? roll * active.drift * Math.PI / 180 * factor("LASER", "laserReduction") * factor("GRIP", "gripDrift")
       : (aimCenter - angle + roll * spread() * Math.PI / 180) * 0.5;
     return { initial: angle, speed, distance: 0, maxAngle };
   }
 
-  function drop({ x, y }) {
-    // One independent roll per kill. Spent slots stay empty so later odds do not inflate.
-    const chance = kind => settings[kind.toLowerCase() + "Drop"];
-    const total = kinds.reduce((sum, kind) => sum + chance(kind), 0);
-    const rollItem = accessoryRandom();
-    let cumulative = 0;
-    const part = kinds.find(kind => {
-      cumulative += chance(kind);
-      return rollItem < cumulative / Math.max(100, total);
-    });
-    if (part && !dropped.has(part)) {
-      dropped.add(part);
-      supplies.push({ x, y, kind: part, amount: 1, ttl: settings.attachmentLife });
+  function expire() {
+    const item = ground.shift();
+    for (let i = supplies.length - 1; i >= 0; i--) {
+      if (supplies[i].source === item || supplies[i] === item.part) supplies.splice(i, 1);
     }
+  }
+
+  function drop(enemy) {
+    if (!(enemy.hp <= 0) || dropped.has(enemy)) return;
+    dropped.add(enemy);
+    const { x, y, weapon, ammo } = enemy;
+    if (weapon) {
+      if (ground.length >= maxDrops) expire();
+      const { id, caliber } = weapon.definition;
+      const item = { x, y, id, ammo: ammo?.rounds ?? 0, ttl: lifetime };
+      ground.push(item);
+      const installed = Object.values(weapon.fitted);
+      if (installed.length) {
+        const kind = installed[Math.floor(accessoryRandom() * installed.length)];
+        item.part = { x, y, kind };
+        supplies.push(item.part);
+      }
+      // Only a fraction of the remaining reserve survives. Loose rounds
+      // keep their original caliber when the physical gun changes hands.
+      if (ammo?.reserve > 0) {
+        const amount = Math.min(window.portAmmoDropLimits[caliber], Math.ceil(ammo.reserve / 6));
+        const kind = caliber === "9mm" ? "PST" : "SMG";
+        supplies.push({ x, y, kind, caliber, amount, source: item });
+      }
+    }
+
+    // Keep the original health share (one sixth of successful supply rolls),
+    // the round budget and partial healing. Health outlives discarded guns.
     if (drops >= settings.supplyLimit) return;
-    const roll = random() * 100;
+    const roll = accessoryRandom() * 100;
     if (roll >= settings.supplyChance) return;
-    const [kind, min, max] = roll < settings.supplyChance / 2 ? ["SMG", 10, 20] : roll < settings.supplyChance * 5 / 6 ? ["PST", 4, 8] : ["HP", 15, 25];
-    supplies.push({ x, y, kind, amount: min + Math.floor(random() * (max - min + 1)), ttl: 45 });
     drops++;
+    if (roll >= settings.supplyChance * 5 / 6) {
+      supplies.push({ x, y, kind: "HP", amount: 15 + Math.floor(accessoryRandom() * 11) });
+    }
   }
 
   function update(dt, player, maxHp, clear) {
+    for (const item of ground) item.ttl -= dt;
+    while (ground.length && ground[0].ttl <= 0) expire();
     for (let i = notices.length - 1; i >= 0; i--) {
       if ((notices[i].ttl -= dt) <= 0) notices.splice(i, 1);
     }
     for (let i = supplies.length - 1; i >= 0; i--) {
       const item = supplies[i];
-      item.ttl -= dt;
-      if (item.ttl <= 0) {
-        supplies.splice(i, 1);
-        continue;
-      }
-      if (player.hp <= 0 || Math.hypot(item.x - player.x, item.y - player.y) > 14 ||
-          !clear(item.x, item.y)) continue;
-      if (names[item.kind]) {
-        fitted.add(item.kind);
-        configure(settings);
-        notices.push({ kind: item.kind, amount: 1, ttl: 1.5 });
-        supplies.splice(i, 1);
-        continue;
-      }
-      const gun = item.kind === "SMG" ? smg : item.kind === "PST" ? pistol : null;
-      const room = gun ? gun.max - gun.reserve : maxHp - player.hp;
-      const take = Math.min(room, item.amount);
+      if (parts[item.kind] || player.hp <= 0) continue;
+      const dx = player.x - item.x, dy = player.y - item.y;
+      // Keep both pickup zones even though loose ammo no longer has a sprite.
+      if (Math.hypot(dx, dy) > pickupRadius && (!item.source ||
+          Math.hypot(dx - ammoPickupOffset, dy) > pickupRadius || !clear(item.x + ammoPickupOffset, item.y))) continue;
+      if (!clear(item.x, item.y)) continue;
+      const health = item.kind === "HP";
+      const take = health ? Math.min(maxHp - player.hp, item.amount) : replenish(item.caliber, item.amount);
       if (take <= 0) continue;
-      if (gun) gun.reserve += take;
-      else player.hp += take;
-      notices.push({ kind: item.kind, amount: take, ttl: 1 });
-      item.amount -= take;
-      if (!item.amount) supplies.splice(i, 1);
+      if (health) {
+        player.hp += take;
+        item.amount -= take;
+      }
+      if (!health || !item.amount) supplies.splice(i, 1);
     }
   }
 
-  function drawPickup(ctx, sprite, kind, color) {
-    const med = kind === "HP", pair = kind === "SMG", extended = kind === "MAG";
-    const height = med ? 11 : extended ? 11.5 : pair ? 10 : 8.5;
-    const width = height * sprite.width / sprite.height;
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = "high";
-    ctx.fillStyle = "#050c14ad";
-    ctx.beginPath();
-    ctx.ellipse(0.6, 2.1, med ? 6.6 : pair ? 5 : 3.5, 3.4, 0, 0, 2 * Math.PI);
-    ctx.fill();
-    ctx.save();
-    ctx.rotate(med ? -0.12 : 0.34);
-    // Pair the SMG magazines and keep a single short one for pistol ammo.
-    if (pair) ctx.drawImage(sprite, -width, -height / 2 + 0.6, width, height);
-    ctx.drawImage(sprite, pair ? 0 : -width / 2, -height / 2, width, height);
-    ctx.restore();
-    ctx.fillStyle = color;
-    ctx.fillRect(-3.5, 5.5, 7, 0.92);
-    if (extended) ctx.fillRect(-0.46, 4, 0.92, 3.9);
-  }
-
-  function drawSupplies(ctx, camX, camY, visible) {
-    for (const item of supplies) {
-      if (!visible(item.x, item.y)) continue;
+  function drawSupplies(ctx, camX, camY, visible, width, height) {
+    const icons = window.portEquipmentArt?.icons;
+    for (const item of ground) {
       const x = Math.round(item.x - camX), y = Math.round(item.y - camY);
-      const color = colors[item.kind];
+      if (x < -24 || y < -24 || x > width + 24 || y > height + 24 || !visible(item.x, item.y)) continue;
+      const gun = icons?.[item.id];
+      if (gun) ctx.drawImage(gun, x - 11, y - 5, 22, 10);
+      const kind = item.part?.kind;
+      if (!kind) continue;
+      const sprite = icons?.[kind] ?? window.portItemArt?.[kind];
+      if (!sprite) continue;
+      const h = Math.min(kind === "MAG" ? 11.5 : 8.5, 15 * sprite.height / sprite.width);
+      const w = h * sprite.width / sprite.height;
       ctx.save();
-      const stacked = names[item.kind] && supplies.some(other =>
-        other !== item && other.x === item.x && other.y === item.y);
-      const sprite = window.portItemArt?.[item.kind];
-      ctx.translate(x, y - (stacked ? (sprite ? 15 : 12) : 0));
-      const glow = ctx.createRadialGradient(0, 0, 1, 0, 0, 11);
-      glow.addColorStop(0, color + "aa");
-      glow.addColorStop(1, color + "00");
-      ctx.fillStyle = glow;
-      ctx.fillRect(-11, -11, 22, 22);
-      if (sprite) {
-        drawPickup(ctx, sprite, item.kind, color);
-        ctx.restore();
-        continue;
-      }
-      ctx.fillStyle = "#10151b";
-      ctx.fillRect(-5, -4, 10, 8);
-      ctx.strokeStyle = color;
-      ctx.lineWidth = 0.6;
-      ctx.strokeRect(-4.5, -3.5, 9, 7);
-      ctx.fillStyle = color;
-      if (item.kind === "LASER") {
-        ctx.fillRect(-3, -1.5, 3, 3);
-        ctx.fillRect(0, -0.4, 3, 0.8);
-        ctx.fillStyle = "#fff1e3";
-        ctx.fillRect(2, -1, 1, 2);
-      } else if (item.kind === "SUPPRESSOR") {
-        ctx.fillRect(-3.5, -1, 7, 2);
-        ctx.fillStyle = "#171b23";
-        ctx.fillRect(-2, -1, 0.6, 2);
-      } else if (item.kind === "MAG") {
-        ctx.fillRect(-2, -2.5, 4, 5);
-        ctx.fillStyle = "#171b23";
-        ctx.fillRect(-1, -1.5, 2, 2.5);
-      } else if (item.kind === "GRIP") {
-        ctx.fillRect(-3, -2, 6, 1.4);
-        ctx.fillRect(-1, -1, 2, 3.5);
-      } else if (item.kind === "OPTIC") {
-        ctx.strokeRect(-2.5, -2.5, 5, 5);
-        ctx.fillRect(-0.8, -0.8, 1.6, 1.6);
-      } else if (item.kind === "HP") {
-        ctx.fillRect(-1, -2.5, 2, 5);
-        ctx.fillRect(-2.5, -1, 5, 2);
-      } else {
-        const count = item.kind === "SMG" ? 4 : 2;
-        for (let i = 0; i < count; i++) ctx.fillRect(i * 2 - count + 0.4, -2, 1.2, 4);
-      }
+      ctx.translate(x, y - 14);
+      ctx.rotate(0.34);
+      ctx.drawImage(sprite, -w / 2, -h / 2, w, h);
       ctx.restore();
     }
   }
 
   function drawNotices(ctx, x, y) {
+    if (!notices.length) return;
+    const { kind, ttl } = notices[0];
+    const label = catalog[kind] ? "已换装 " + catalog[kind].name : parts[kind].name + " 已装配";
     ctx.save();
     ctx.textAlign = "center";
     ctx.lineWidth = 1.5;
-    notices.forEach(({ kind, amount, ttl }, i) => {
-      ctx.font = names[kind] ? "bold 8px sans-serif" : "bold 6px monospace";
-      const label = names[kind] ? names[kind] + " 已装配" : `+${amount} ${kind}`;
-      const top = y - 30 - (1 - ttl) * 11 - 8 * i;
-      ctx.globalAlpha = Math.min(1, ttl * 2);
-      ctx.strokeStyle = "#10151b";
-      ctx.strokeText(label, x, top);
-      ctx.fillStyle = colors[kind];
-      ctx.fillText(label, x, top);
-    });
+    ctx.font = "bold 8px sans-serif";
+    ctx.globalAlpha = Math.min(1, ttl * 2);
+    ctx.strokeStyle = "#10151b";
+    ctx.strokeText(label, x, y - 30);
+    ctx.fillStyle = parts[kind]?.color ?? "#82ffd1";
+    ctx.fillText(label, x, y - 30);
     ctx.restore();
   }
 
+  function heldGun() {
+    return swap && swap.progress >= 0.5 ? swap.to : active;
+  }
+
   function drawAttachments(ctx, muzzle, pistol, textured = false) {
-    if (textured && !pistol && fitted.has("GRIP")) {
+    const gun = heldGun();
+    if (hasPart("COMPENSATOR", gun)) {
+      ctx.fillStyle = "#141719";
+      ctx.fillRect(-1.08, muzzle, 2.16, 2.5);
+      ctx.fillStyle = "#acaa98";
+      for (let i = 0; i < 3; i++) ctx.fillRect(-0.9, muzzle + 0.25 + i * 0.8, 1.8, 0.3);
+    }
+    if (hasPart("QUICKMAG", gun)) {
+      ctx.fillStyle = "#92c582";
+      ctx.fillRect(-0.85, 0.65, 1.7, 0.45);
+    }
+    if (textured && !pistol && hasPart("GRIP", gun)) {
       ctx.fillStyle = "#161611";
       ctx.fillRect(-1.7, -6.2, 3.4, 2.3);
       ctx.fillStyle = "#726c54";
       for (let i = 0; i < 3; i++) ctx.fillRect(-1.5, -6 + i * 0.68, 3, 0.24);
     }
-    if (textured && fitted.has("LASER")) {
+    if (textured && hasPart("LASER", gun)) {
       const y = pistol ? -3.5 : -8.4;
       ctx.fillStyle = "#202527";
       ctx.fillRect(0.82, y, 1.12, 2.17);
@@ -278,7 +370,7 @@ window.createPortLoadout = function createPortLoadout(random, accessoryRandom, s
       ctx.fillStyle = "#ff4a3d";
       ctx.fillRect(1, y, 0.76, 0.48);
     }
-    if (textured && fitted.has("SUPPRESSOR")) {
+    if (textured && hasPart("SUPPRESSOR", gun)) {
       const length = pistol ? 2.18 : 3.96;
       ctx.fillStyle = "#100f12";
       ctx.beginPath();
@@ -290,13 +382,13 @@ window.createPortLoadout = function createPortLoadout(random, accessoryRandom, s
       ctx.fillRect(-0.6, muzzle + 0.24, 0.27, length - 0.52);
       ctx.fillStyle = "#211f20";
       for (const t of [0.21, 0.72, 0.84]) ctx.fillRect(-0.9, muzzle + length * t, 1.8, 0.13);
-    } else if (fitted.has("SUPPRESSOR")) {
+    } else if (hasPart("SUPPRESSOR", gun)) {
       ctx.fillStyle = "#162226";
       ctx.fillRect(-1.35, muzzle, 2.7, pistol ? 2.5 : 4);
       ctx.fillStyle = "#598683";
       ctx.fillRect(-0.9, muzzle + 0.4, 0.6, pistol ? 1.7 : 3);
     }
-    if (textured && fitted.has("OPTIC")) {
+    if (textured && hasPart("OPTIC", gun)) {
       ctx.fillStyle = "#121113";
       ctx.beginPath();
       ctx.roundRect(-1.06, -2.87, 2.12, 1.8, 0.4);
@@ -307,7 +399,7 @@ window.createPortLoadout = function createPortLoadout(random, accessoryRandom, s
       ctx.fillRect(-0.64, -2.5, 1.28, 0.75);
       ctx.fillStyle = "#ff8170";
       ctx.fillRect(-0.28, -2.38, 0.56, 0.32);
-    } else if (fitted.has("OPTIC")) {
+    } else if (hasPart("OPTIC", gun)) {
       ctx.fillStyle = "#151820";
       ctx.fillRect(-1.3, -3.1, 2.6, 1.8);
       ctx.fillStyle = "#ff6565";
@@ -319,22 +411,24 @@ window.createPortLoadout = function createPortLoadout(random, accessoryRandom, s
     ctx.save();
     ctx.font = "bold 12px sans-serif";
     ctx.textAlign = "center";
-    kinds.forEach((kind, i) => {
-      const x = 8 + i * 53;
-      const owned = fitted.has(kind);
-      const color = owned ? colors[kind] : "#77879b";
+    const width = 264 / mounts.length;
+    mounts.forEach((mount, i) => {
+      const x = 8 + i * width;
+      const kind = fitted[active.slot][mount];
+      const owned = kind && hasPart(kind);
+      const color = owned ? parts[kind].color : "#77879b";
       ctx.fillStyle = color + (owned ? "25" : "10");
-      ctx.fillRect(x, 118, 50, 24);
+      ctx.fillRect(x, 118, width - 2, 24);
       ctx.fillStyle = color;
-      ctx.fillText(names[kind], x + 25, 123);
-      if (owned && (kind !== "GRIP" || active.auto)) ctx.fillRect(x, 140, 50, 2);
+      ctx.fillText(owned ? parts[kind].label : mountLabels[mount], x + width / 2 - 1, 123);
+      if (owned) ctx.fillRect(x, 140, width - 2, 2);
     });
     ctx.textAlign = "left";
     slots.forEach((gun, i) => {
       const selected = active === gun;
       const y = 37 + i * 40;
       const ratio = gun.ammo / gun.capacity;
-      const accent = gun.auto ? colors.SMG : colors.PST;
+      const accent = gun.slot === "primary" ? colors.SMG : colors.PST;
       const ink = !gun.ammo ? "#ff6369" : ratio < 0.2 ? "#ff9740" : accent;
       ctx.fillStyle = selected ? accent + "20" : "#ffffff06";
       ctx.fillRect(8, y, 264, 36);
@@ -342,13 +436,22 @@ window.createPortLoadout = function createPortLoadout(random, accessoryRandom, s
       ctx.fillRect(8, y, 3, 36);
       ctx.font = "bold 13px monospace";
       ctx.fillStyle = selected ? "#ffffff" : "#bac3d3";
-      ctx.fillText(`${i + 1}  ${gun.name}`, 18, y + 5);
-      ctx.font = "11px monospace";
-      ctx.fillStyle = selected ? accent : "#9caabe";
-      let mode = gun.auto ? "AUTO" : "SEMI";
-      if (selected && reload > 0) mode = `LOAD ${Math.floor(reload * 100)}%`;
-      if (swap?.to === gun) mode = `SWAP ${Math.floor(swap.progress * 100)}%`;
-      ctx.fillText(mode, 105, y + 6);
+      ctx.fillText(`${i + 1}  ${gun.name}`, 18, y + 5, 79);
+      ctx.font = "bold 11px sans-serif";
+      ctx.fillStyle = gun.fullAuto ? colors.SMG : colors.PST;
+      const bars = gun.fullAuto ? 3 : 1;
+      for (let j = 0; j < bars; j++) ctx.fillRect(109 - 4 * j, y + 7, 2.5, 9);
+      ctx.fillText(gun.fullAuto ? "连发" : "单发", 115, y + 5);
+      const progress = swap?.to === gun ? swap.progress : selected ? reload : 0;
+      if (progress > 0) {
+        ctx.font = "10px monospace";
+        ctx.fillStyle = "#ffffff";
+        ctx.fillText(`${swap?.to === gun ? "SWAP" : "LOAD"} ${Math.floor(progress * 100)}%`, 142, y + 6, 47);
+      } else {
+        ctx.font = "10px monospace";
+        ctx.fillStyle = "#a5b9ca";
+        ctx.fillText(gun.definition.caliber, 142, y + 6, 47);
+      }
       ctx.font = "bold 14px monospace";
       ctx.textAlign = "right";
       ctx.fillStyle = ink;
@@ -366,16 +469,15 @@ window.createPortLoadout = function createPortLoadout(random, accessoryRandom, s
 
   return {
     get active() { return active; },
-    get held() { return swap && swap.progress >= 0.5 ? swap.to : active; },
+    get held() { return heldGun(); },
     get switching() { return !!swap; },
-    get laser() { return fitted.has("LASER"); },
+    get laser() { return hasPart("LASER"); },
     get shotVolume() { return factor("SUPPRESSOR", "quietAudio"); },
     get shotRange() { return factor("SUPPRESSOR", "quietRange"); },
     get shotAlert() { return factor("SUPPRESSOR", "quietAlert"); },
-    configure, drawAttachments,
-    hasPart(kind) { return fitted.has(kind); },
+    configure, drawAttachments, hasPart, exchangePart, exchangeWeapon, replenish,
     get focus() { return focus; },
     resetAim() { focus = 0; },
-    slots, supplies, notices, select, tick, swapPose, spread, advance, trajectory,
+    slots, ground, supplies, notices, select, tick, swapPose, spread, recordShot, advance, trajectory,
     drop, update, drawSupplies, drawNotices, drawPanel };
 };

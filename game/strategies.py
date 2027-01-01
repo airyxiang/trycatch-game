@@ -29,6 +29,9 @@ class RandomStrategy:
         live = attacker.live_bullets
         blank = attacker.blank_bullets
 
+        if attacker.hidden_bullets and (live + blank == 0 or self.rng.random() < 0.35):
+            return BulletType.HIDDEN
+
         if live <= 0 and blank <= 0:
             raise ValueError("Attacker has no bullets remaining.")
         if live <= 0:
@@ -46,3 +49,18 @@ class RandomStrategy:
             return False
         return self.rng.random() < self.dodge_probability
 
+
+
+def deepseek_settings() -> dict[str, str]:
+    """Server-side configuration reserved for a future DeepSeek strategy adapter.
+
+    The adapter must receive only the acting player's filtered TurnContext.
+    Configuration alone does not enable network requests or change the strategy.
+    """
+    import os
+
+    return {
+        "api_key": os.environ.get("DEEPSEEK_API_KEY", ""),
+        "base_url": os.environ.get("DEEPSEEK_BASE_URL", "https://api.deepseek.com"),
+        "model": os.environ.get("DEEPSEEK_MODEL", "deepseek-chat"),
+    }

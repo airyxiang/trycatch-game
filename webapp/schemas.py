@@ -21,10 +21,12 @@ class PlayerStateModel(BaseModel):
     dodges_left: int
     live_bullets: int
     blank_bullets: int
+    hidden_bullets: list[Literal[BulletType.LIVE, BulletType.BLANK]] = Field(default_factory=list)
+    dodge_streak: int = 0
 
     @property
     def total_bullets(self) -> int:
-        return self.live_bullets + self.blank_bullets
+        return self.live_bullets + self.blank_bullets + len(self.hidden_bullets)
 
 
 class PublicPlayerModel(BaseModel):
@@ -32,9 +34,13 @@ class PublicPlayerModel(BaseModel):
     hp: int
     dodges_left: int
     total_bullets: int
+    live_bullets: int
+    blank_bullets: int
+    hidden_bullets: list[Literal["?"]] = Field(default_factory=list)
+    dodge_streak: int = 0
 
 
-class EventModel(BaseModel):
+class PublicEventModel(BaseModel):
     turn_index: int
     attacker_name: str
     defender_name: str
@@ -43,11 +49,17 @@ class EventModel(BaseModel):
     hit: bool
     attacker_hp_after: int
     defender_hp_after: int
+    defender_dodges_left_after: int
+    defender_dodge_streak_after: int = 0
+    hidden_bullet_awarded: bool = False
+    dodge_bonus: bool = False
+
+
+class EventModel(PublicEventModel):
     attacker_live_after: int
     attacker_blank_after: int
     defender_live_after: int
     defender_blank_after: int
-    defender_dodges_left_after: int
 
 
 class SessionModel(BaseModel):
@@ -85,7 +97,7 @@ class StateResponse(BaseModel):
     you: PlayerStateModel
     opponent: PublicPlayerModel
     attacker_name: str | None
-    events: list[EventModel]
+    events: list[PublicEventModel]
 
 
 class RpsRequest(BaseModel):
@@ -95,3 +107,4 @@ class RpsRequest(BaseModel):
 class ActionRequest(BaseModel):
     bullet_type: BulletType | None = None
     dodge: bool | None = None
+    hidden_index: int | None = Field(default=None, ge=0)

@@ -1,0 +1,154 @@
+.preview { --rail: clamp(212px,calc((100dvh - 265px) / 2.22),300px); }
+.preview .panel {
+  --accent: #92ebce;
+  --rule: #304843;
+  align-content:start;
+  gap: 14px;
+  color: #d6e7e3;
+  font: 12px/1.45 system-ui, sans-serif;
+}
+.preview .panel .card {
+  min-height: 0;
+  padding: 0;
+  border: 1px solid var(--rule);
+  border-radius: 0;
+  background: linear-gradient(110deg,#172925,#0c1819);
+  clip-path: polygon(8px 0,100% 0,100% calc(100% - 8px),calc(100% - 8px) 100%,0 100%,0 8px);
+}
+.preview .panel .card + .card,
+.preview .status { display:flex; flex-direction:column; min-height:0; }
+.preview .status { flex:1; gap:3px; }
+.preview .panel-title {
+  display:flex;
+  align-items:center;
+  gap:8px;
+  margin:0;
+  padding:4px 10px;
+  color:var(--accent);
+  font:bold 12px/1.4 monospace;
+  letter-spacing:2px;
+}
+.preview .panel-title::before {content:"";width:4px;height:11px;background:currentColor}
+.preview .panel-title::after {
+  content:"";flex:1;height:5px;
+  background:repeating-linear-gradient(115deg,#415853 0 2px,transparent 2px 5px);
+}
+.preview #minimap, .preview #status-ui, .preview #team-status {
+  display:block; flex:none; width:100%; height:auto; border-radius:0; image-rendering:auto;
+}
+.preview #minimap {
+  outline:1px solid #88dfca50;outline-offset:-3px;
+  background:#071211;
+}
+.preview .map-tools {display:flex;align-items:center}
+.preview .map-tools {justify-content:space-between; padding-left:10px; border-top:1px solid var(--rule)}
+.preview #port-coordinates, .preview #bearing {
+  font:600 12px/1.6 ui-monospace,monospace; white-space:pre; color:var(--accent);
+}
+.preview #bearing {padding:0 10px 3px;color:#ffd17b}
+.preview .panel button {
+  cursor:pointer; border:0; margin:0; background:transparent;
+  color:#a2bcb7; font:600 12px/1.4 system-ui; padding:5px 10px;
+}
+.preview .panel button:hover, .preview .panel button[aria-pressed=true] {
+  background:#23403a;color:var(--accent);box-shadow:inset 0 -2px var(--accent);
+}
+.preview .panel kbd {font:11px monospace;border:1px solid #597770;padding:0 3px}
+.preview #mark-point {border-left:1px solid var(--rule);color:var(--accent)}
+.preview.marking #minimap {cursor:crosshair;outline:2px solid #ffd17b}
+.preview.marking #mark-point {color:#ffd17b;box-shadow:inset 0 -2px currentColor}
+.preview.marking :is(#debug-toggle,#orders-toggle) {opacity:.4;pointer-events:none}
+.preview #district-name {
+  padding:5px 10px;
+  font:600 13px/1.4 system-ui;
+  color:#e0f3eb;
+}
+.preview #district-name::before {content:"⌖";margin-right:7px;color:#92ebce}
+.preview .squad-card .panel-title {padding-block:0}
+.preview #radio-open {order:1;display:flex;align-items:center;gap:5px;color:var(--accent);padding:6px 0 6px 6px}
+#squad-subtitles {
+  position:absolute;bottom:2.5%;left:1.6%;width:40%;pointer-events:none;
+  display:flex;flex-direction:column;align-items:flex-start;gap:5px;
+  font:500 clamp(12px,1vw,16px)/1.5 system-ui;text-shadow:0 1px 3px #000;
+}
+#squad-subtitles div {
+  max-width:100%;padding:4px 14px 5px 10px;border-left:2px solid var(--ink);
+  background:linear-gradient(90deg,#061314ed,#071416ad 85%,#07141670);color:#f4faf9;
+  animation:subtitle-in .2s ease-out;
+}
+#squad-subtitles strong,#radio-log strong {display:block;font:650 .88em/1.6 monospace;color:var(--ink);white-space:pre}
+#squad-subtitles span {display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+@keyframes subtitle-in {from {opacity:0;transform:translateY(6px)}}
+#radio-log {
+  --ink:#93e7cb;
+  width:min(540px,90vw);height:min(570px,80dvh);padding:0;
+  color:#def0e9;background:linear-gradient(135deg,#162a28,#0b1619);
+  border:1px solid #53736b;box-shadow:0 18px 70px #0009;
+}
+#radio-log[open] {display:flex;flex-direction:column}
+#radio-log::backdrop {background:#020a0ec2}
+#radio-log header,#radio-log footer,#radio-log nav {display:flex;align-items:center}
+#radio-log header {padding:12px 18px;gap:14px}
+#radio-log header strong {font:bold 18px system-ui;letter-spacing:2px}
+#radio-log header span,#radio-log footer {font:12px monospace;letter-spacing:1px;color:#96b5ad}
+#radio-log button {border:none;color:#b2c9c4;background:transparent;padding:9px 5px;cursor:pointer;font:600 13px system-ui}
+#radio-log #radio-close {margin-left:auto;padding:0 6px;font:22px monospace}
+#radio-log nav {border-block:1px solid #34514d}
+#radio-log nav button {flex:1}
+#radio-log button:hover,#radio-log button[aria-pressed=true] {color:var(--ink);background:#253f39;box-shadow:inset 0 -2px var(--ink)}
+#radio-log #objective-lines {
+  flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;padding:6px 20px;
+  background:#07131480;color:#d4e4e1;scrollbar-color:#507168 transparent;
+  font:14px/1.6 system-ui;white-space:pre-wrap;
+}
+#radio-log #objective-lines div {padding:10px 0;border-bottom:1px solid #ffffff12}
+#radio-log footer {justify-content:space-between;padding:12px 18px;border-top:1px solid #34514d}
+
+@media (min-width:801px) and (min-height:541px) and (max-height:850px) {
+  .preview {--rail:clamp(215px,calc((100dvh - 245px) / 2.22),275px)}
+  .preview .panel {gap:12px}
+  .preview .panel-title {padding:2px 9px}
+  .preview .panel button,.preview #radio-open {padding:3px 6px}
+  .preview #district-name {padding:3px 8px;font-size:12px}
+  .preview #bearing {font-size:11px}
+}
+@media (min-width:801px) and (min-height:541px) and (max-height:705px) {
+  .preview .sub, .preview .badge {display:none}
+}
+/* In short landscape windows the map and equipment share the top row. */
+@media (min-width:1050px) and (min-height:541px) and (max-height:705px) {
+  .preview {--rail:440px}
+  .preview .panel {grid-template-columns:repeat(2,minmax(0,1fr))}
+  .preview .panel .card:nth-child(2) {justify-content:center}
+  .preview .status {flex:0}
+  .preview .squad-card {grid-column:1/-1}
+  .preview #team-status {max-width:calc((100dvh - 434px) * 2.12);margin:auto}
+}
+@media (max-width:800px), (max-height:540px) {
+  .preview .panel {width:min(100%,320px);justify-self:center}
+}
+
+#result-actions {
+  position:absolute;
+  left:50%;
+  transform:translate(-50%,-50%);
+  display:flex;
+  gap:2%;
+  min-width:min(96%,270px);
+  z-index:4;
+}
+#result-actions > * {
+  flex:1;
+  background:#122635;
+  color:#e0edf2;
+  border:1px solid #526978;
+  border-radius:0;
+  font:700 clamp(11px,1.6vh,17px)/1.2 system-ui;
+  text-decoration:none;
+  padding:.48em 0;
+  text-align:center;
+  white-space:nowrap;
+  cursor:pointer;
+}
+#result-actions #retry { color:#091820; background:#7effcb; border-color:#7effcb; flex:1.4; }
+#result-actions > :is(:hover,:focus-visible) { outline:2px solid white; outline-offset:1px; }

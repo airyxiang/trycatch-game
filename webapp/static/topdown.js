@@ -19,6 +19,8 @@
   if (statusUiCtx) statusUiCtx.imageSmoothingEnabled = false;
 
   const debug = window.createPortDebug?.();
+  const deployment = window.portDeployment?.snapshot(window.operationMap);
+  const resultActions = window.portDeployment && document.body && document.getElementById("result-actions");
   // The legacy route has fixed settings and never mounts the debug controls.
   let tuning = debug?.settings ?? {
     near: 280, far: 520, fov: 140, clear: 24, fog: true,
@@ -106,10 +108,12 @@
         return [
           loadBuffer("pistol", "/resources/sound/sfx-pack-gun_sfx/v1/gunshot/m4a/gunshot_06.m4a"),
           loadBuffer("smg", "/resources/sound/Snake's Authentic Gun Sounds/Full Sound/5.56/MP3/556 Single MP3.mp3"),
+          loadBuffer("silencedSmg", "/resources/sound/silenced_submachine_gun.mp3"),
           loadBuffer("pistolOut", snake + "/& More/Pistol/WAV/9mm Pistol Reload 1.wav"),
           loadBuffer("pistolIn", snake + "/& More/Pistol/WAV/9mm Pistol Reload 2.wav"),
           loadBuffer("smgReload", "/resources/sound/sfx-pack-gun_sfx/v1/reload/wav/reload_03.wav"),
-          loadBuffer("enemy", "/resources/sound/Snake's Authentic Gun Sounds/Full Sound/7.62x39/MP3/762x39 Single MP3.mp3"),
+          loadBuffer("enemy", "/resources/sound/Snake's Authentic Gun Sounds/Full Sound/7.62x39/MP3/762x39 Single MP3.mp3")
+            .then(() => buffers.set("akm", buffers.get("enemy"))),
           ...shellClips.map(clip => loadBuffer(clip.name, cyber + "/" + clip.name + ".wav")),
         ];
       }
@@ -157,9 +161,9 @@
       const gainNode = ctxAudio.createGain();
       gainNode.gain.value = base * k * k;
 
-      let tail = gainNode;
+      let tail = gainNode, panner;
       if (typeof ctxAudio.createStereoPanner === "function") {
-        const panner = ctxAudio.createStereoPanner();
+        panner = ctxAudio.createStereoPanner();
         panner.pan.value = panAmt;
         gainNode.connect(panner);
         tail = panner;
@@ -170,6 +174,29 @@
       src.buffer = buf;
       src.playbackRate.value = rate;
       src.connect(gainNode);
+      if (opts.follow) {
+        // Fade positional sounds with the live cloud or treatment, including on pause.
+        const offset = opts.offset ?? 0;
+        const length = buf.duration - offset;
+        src.loop = opts.loop;
+        if (opts.seconds) src.playbackRate.value = length / opts.seconds;
+        gainNode.gain.value = 0;
+        src.start(0, offset + opts.progress * length);
+        let level, side;
+        return {
+          update(value, pan) {
+            const now = ctxAudio.currentTime;
+            if (value !== level) gainNode.gain.setTargetAtTime(value, now, .025);
+            if (panner && pan !== side) panner.pan.setTargetAtTime(pan, now, .025);
+            level = value;
+            side = pan;
+          },
+          stop() {
+            gainNode.gain.setTargetAtTime(0, ctxAudio.currentTime, .01);
+            src.stop(ctxAudio.currentTime + .05);
+          },
+        };
+      }
       if (opts.duration) {
         const start = ctxAudio.currentTime + (opts.delay ?? 0);
         const end = start + opts.duration / rate;
@@ -195,17 +222,19 @@
       reloadSource = currentClip = null;
     }
 
-    function syncReload(auto, elapsed) {
+    function syncReload(definition, remaining, duration) {
       // Schedule up to one simulation step ahead. Resume from the animation clock.
-      const clips = auto ? smgReload : pistolReload;
-      const clip = clips.find(c => elapsed + 0.05 >= c.start && elapsed < c.end);
+      const rate = RELOAD_TIME / duration;
+      const elapsed = (duration - remaining) * rate;
+      const clips = definition.reload === "smg" ? smgReload : pistolReload;
+      const clip = clips.find(c => elapsed + 0.05 * rate >= c.start && elapsed < c.end);
       if (clip === currentClip) return;
       if (reloadSource) stopReload();
       if (!clip) return;
-      const volume = auto ? tuning.smgReloadVolume : tuning.pistolReloadVolume;
+      const volume = tuning[definition.prefix + "ReloadVolume"];
       const played = Math.max(0, elapsed - clip.start);
       reloadSource = playAt(clip.name, listenerX, listenerY, {
-        base: volume / 100 * clip.level, delay: Math.max(0, clip.start - elapsed),
+        base: volume / 100 * clip.level, rate, delay: Math.max(0, clip.start - elapsed) / rate,
         offset: clip.offset + played, duration: clip.end - clip.start - played,
       });
       if (reloadSource) currentClip = clip;
@@ -257,7 +286,27 @@
       source.start(now);
       source.stop(end);
     }
-    return { meleeCue, ensure, setListener, playAt, latency, effects, steps, ambience, voices, syncReload, stopReload, extractionCue };
+    // Follow the simulation envelope so overlapping flashes never stack tones.
+    let ringing;
+    function syncRing(level) {
+      if (!level && !ringing) return;
+      if (!ringing) {
+        if (ctxAudio.state !== "running" || !ctxAudio.createOscillator) return;
+        const tone = ctxAudio.createOscillator(), gain = ctxAudio.createGain();
+        tone.frequency.value = 2350;
+        gain.gain.value = 0;
+        tone.connect(gain);
+        gain.connect(master);
+        tone.start();
+        ringing = { tone, gain };
+      }
+      ringing.gain.gain.setTargetAtTime(.09 * level, ctxAudio.currentTime, .015);
+      if (!level) {
+        ringing.tone.stop(ctxAudio.currentTime + .08);
+        ringing = null;
+      }
+    }
+    return { pausePlanning: () => ctxAudio.suspend?.(), meleeCue, ensure, setListener, playAt, latency, effects, steps, ambience, voices, syncReload, stopReload, extractionCue, syncRing };
   }
 
   // Cyber Apps Gun SFX v1. Play only the first impact and its short tail.
@@ -267,17 +316,34 @@
     { name: "shellcasings_08", offset: 0.017, duration: 0.37 },
   ];
 
-  function playShot(kind, x, y, rate) {
+  function playShot(kind, x, y, rate, enemyWeapon) {
     if (!debug) {
       audio.playAt("fire", x, y, { base: kind === "enemy" ? 0.7 : 0.85, radius: 980, rate });
       return;
     }
-    audio.playAt(kind, x, y, {
-      base: tuning[kind + "Volume"] / 100 * (kind === "enemy" ? 1 : loadout.shotVolume),
+    const enemy = kind === "enemy";
+    const weapon = enemy ? enemyWeapon?.definition : loadout.active.definition;
+    const silenced = enemy ? enemyWeapon?.silenced : weapon?.slot === "primary" && loadout.hasPart("SUPPRESSOR");
+    const volume = enemy ? (silenced ? 1 - tuning.quietAudio / 100 : 1) : loadout.shotVolume;
+    audio.playAt(silenced ? "silencedSmg" : weapon?.shot ?? kind, x, y, {
+      base: tuning[kind + "Volume"] / 100 * volume * (silenced ? .55 : 1),
       radius: 980,
-      rate: kind === "smg" ? rate * 1.08 : rate,
-      offset: (tuning.shotOffsetMs + (kind === "enemy" ? 20 : 0)) / 1000,
+      rate: rate * (weapon?.pitch ?? 1),
+      // Isolate the first shot of the burst before the next attack at 150 ms.
+      offset: silenced ? .04 : (tuning.shotOffsetMs + (enemy && weapon?.id !== "MP5" ? 20 : 0)) / 1000,
+      duration: silenced ? .098 : undefined,
     });
+  }
+
+  function playLandings(flight, previous, current) {
+    const origin = flight.drops[0];
+    for (const [i, time] of flight.touchdowns.entries()) {
+      if (previous < time && current >= time) {
+        const { x, y } = flight.drops[i];
+        audio.setListener(origin.x, origin.y);
+        audio.effects?.play("landing", tuning, x, y, { radius: 420, pan: (x - origin.x) / 420 });
+      }
+    }
   }
 
   function playCaseLanding(x, y) {
@@ -288,6 +354,7 @@
     });
   }
 
+  const portRound = window.createPortRound;
   const TILE = 16;
   const MAP_W = 2000;
   const MAP_H = 2000;
@@ -296,6 +363,7 @@
 
   // Explored fog grid (smaller cells -> less blocky fog).
   const EXPLORE_CELL = 4;
+  const PERSONAL_TERRAIN = 1, SHARED_TERRAIN = 2;
   const EXP_W = Math.floor(MAP_W / EXPLORE_CELL);
   const EXP_H = Math.floor(MAP_H / EXPLORE_CELL);
 
@@ -349,7 +417,7 @@
   const PLAYER_SPRINT_SPEED = 70;
 
   const STAMINA_MAX = 100;
-  const STAMINA_DRAIN_PER_S = 12.5;
+  const STAMINA_DRAIN_PER_S = portRound ? 5.8 : 12.5;
   const STAMINA_EXHAUST_SECONDS = 4.0;
   const STAMINA_REGEN_IDLE_PER_S = 22;
   const STAMINA_REGEN_WALK_PER_S = 14;
@@ -370,14 +438,17 @@
 
   const KNIFE_RANGE = 18;
   const KICK_RANGE = 22;
-  const KICK_COST = 15;
+  const MELEE_KEY = portRound ? "F" : "V";
+  const MELEE_COST = 15;
+  const SIDE_THROW = { kinds: ["sweep", "hipThrow"], duration: 0.65, damage: 10, stun: 2 };
+  const REAR_THROW = { kinds: ["pull", "trip"], duration: 0.75, damage: 15, stun: 2.5 };
+  const THROW_RANGE = 20;
   const SNEAK_SPEED = 18;
 
   const BLOCK_ANGLE_DEG = 80;
 
   const ENEMY_WALK_SPEED = 28;
   const ENEMY_ENGAGE_SPEED = 36;
-  const portRound = window.createPortRound;
   const ENEMY_FOV_DEG = 120;
 
   const VIS_RAYS_FAR = 240;
@@ -645,12 +716,61 @@
       const cx = Math.floor(x / EXPLORE_CELL);
       const cy = Math.floor(y / EXPLORE_CELL);
       if (cx < 0 || cy < 0 || cx >= EXP_W || cy >= EXP_H) continue;
-      explored[cy * EXP_W + cx] = 1;
+      explored[cy * EXP_W + cx] = PERSONAL_TERRAIN;
       markMiniExplored(x, y);
     }
   }
 
+  // Fill grid cell centers between polygon crossings. Sparse rays alone leave
+  // holes in the tactical map and can reject destinations on a known road.
+  function markSharedTerrain(points) {
+    const rows = [];
+    const cell = value => Math.ceil(value / EXPLORE_CELL - .5);
+    let prev = points[points.length - 1];
+    for (const p of points) {
+      const start = Math.max(0, cell(Math.min(prev.y, p.y)));
+      const end = Math.min(EXP_H, cell(Math.max(prev.y, p.y)));
+      for (let cy = start; cy < end; cy++) {
+        const y = (cy + .5) * EXPLORE_CELL;
+        const x = prev.x + (p.x - prev.x) * (y - prev.y) / (p.y - prev.y);
+        (rows[cy] ??= []).push(cell(x));
+      }
+      prev = p;
+    }
+    rows.forEach((crossings, cy) => {
+      crossings.sort((a, b) => a - b);
+      for (let i = 1; i < crossings.length; i += 2) {
+        const end = Math.min(EXP_W, crossings[i]);
+        for (let cx = Math.max(0, crossings[i - 1]); cx < end; cx++) {
+          const index = cy * EXP_W + cx;
+          if (explored[index]) continue;
+          explored[index] = SHARED_TERRAIN;
+          markMiniExplored((cx + .5) * EXPLORE_CELL, (cy + .5) * EXPLORE_CELL);
+        }
+      }
+    });
+  }
+
+  const terrainScans = new WeakMap();
+  const sharedCovers = new Set();
+  function updateSharedTerrain() {
+    for (const a of allies.members) {
+      if (a.hp <= 0) continue;
+      const last = terrainScans.get(a);
+      const revision = tactics.revision;
+      if (last && last.far === tuning.far && last.revision === revision &&
+          ((last.x === a.x && last.y === a.y) || (a.stepping && state.time < last.next))) continue;
+      const terrain = window.tracePortTerrain(a, covers, tuning.far, VIS_RAYS_FAR, raycastRect, tactics);
+      markSharedTerrain(terrain.points);
+      for (const box of terrain.hits) sharedCovers.add(box);
+      scene?.recordSharedTerrain(terrain);
+      terrainScans.set(a, { x: a.x, y: a.y, far: tuning.far, revision, next: state.time + .1 });
+    }
+  }
+
   function updateExplored() {
+    // Teammates can move independently while the player's boundary stays cached.
+    if (allies) updateSharedTerrain();
     const ox = player.x;
     const oy = player.y;
     // Reuse these rays for minimap and fallback masking. Port cover is static.
@@ -684,6 +804,11 @@
 
   const rng = mulberry32(Date.now() & 0xffffffff);
   const explored = new Uint8Array(EXP_W * EXP_H);
+
+  function recordExploration() {
+    updateExplored();
+    scene?.recordExploration(player, tactics);
+  }
 
   // The north-facing sprite pivots at the shoulders, 18 units below the muzzle.
   const PLAYER_SPRITE_SIZE = 26;
@@ -886,13 +1011,15 @@
   }
 
   let sight = null;
-  let loadout = null;
+  let loadout = null, loot = null;
+  const armory = window.createPortArmory?.(mulberry32(Date.now() ^ 0x529abcd));
   const FILE_COUNT = 5;
   let world = portRound ? null : genWorld();
   let { grounds, covers, safeCandidates, patrolSeeds, playerSpawn } = world || {};
 
   const villaMode = !!portRound && window.operationMap === "villa";
-  let villaFloor, villaTrees, villaSky, vipTeam;
+  let villaFloor, villaTrees, villaSky, vipTeam, footprints;
+  const villaWeather = villaMode && !scene && window.createPortWeather?.();
   function planVip(map) {
     map.vipPlan = window.villaVip.build(map, tuning, mulberry32(map.seed ^ 0x5231), raycastRect);
   }
@@ -919,7 +1046,10 @@
   function startPortRound(preview) {
     world = preview ?? generatePortMap(tuning.mapSeed || rngInt(rng, 1, 999999));
     ({ grounds, covers, safeCandidates, patrolSeeds, playerSpawn } = world);
+    if (villaMode) footprints = window.createVillaFootprints(world);
     if (villaMode && !scene) {
+      villaWeather?.reset(world);
+      villaWeather?.configure(BASE_W, BASE_H, tuning);
       villaFloor = document.createElement("canvas");
       villaFloor.width = villaFloor.height = MAP_W;
       window.villaArt.ground(villaFloor.getContext("2d"), world);
@@ -928,7 +1058,7 @@
     }
     scene?.build(world, MAP_W, MAP_H, {
       near: tuning.near, far: tuning.far, clear: tuning.clear,
-      halfFov: degToRad(tuning.fov) / 2, rays: VIS_RAYS_FAR, raycastRect,
+      halfFov: degToRad(tuning.fov) / 2, rays: VIS_RAYS_FAR, raycastRect, directView, covers,
     });
   }
 
@@ -1040,13 +1170,14 @@
   let combat = null;
   let extractionView = null;
   let playerFall = null;
-  let tactics, props, radio, alertness, tasks, hearingHud;
+  let tactics, props, radio, dialogue, alertness, tasks, hearingHud;
   const taskRandom = portRound && mulberry32(Date.now() ^ 0x38c4a613);
   let siege = null;
   let patrolPlan = null;
   let searchPlan = null;
   let coverPlan = null;
   let squads = null;
+  let allies = null, rescue = null;
   let survival = null;
 
   function classicExtraction() {
@@ -1102,6 +1233,10 @@
     if (siege) audio.extractionCue?.(true);
     mission.extractReady = true;
 
+    addHelipad(best);
+  }
+
+  function addHelipad(best) {
     grounds.push({
       kind: "helipad",
       x: clamp(best.x - 70, 0, MAP_W - 140),
@@ -1147,6 +1282,7 @@
     ammo: MAG_SIZE,
     reserve: RESERVE_AMMO_MAX,
     reloadT: 0,
+    reloadDuration: RELOAD_TIME,
     fireCd: 0,
 
     rollT: 0,
@@ -1197,7 +1333,7 @@
   }
 
   function emitSound(kind, x, y, volume, radius, srcId = null) {
-    alertness?.signal(kind, kind === "gun" ? loadout.shotAlert : 1);
+    alertness?.signal(kind, kind === "gun" && !srcId ? loadout.shotAlert : 1);
     const src = kind.startsWith("enemy_") ? "enemy" : "player";
     state.sounds.push({
       id: `${state.time.toFixed(2)}-${Math.floor(rng() * 1e9)}`,
@@ -1220,11 +1356,11 @@
     state.particles.push(p);
   }
 
-  function spawnMuzzleFlash(x, y, dirx, diry, offset = PLAYER_RADIUS + 3.5, auto = false) {
+  function spawnMuzzleFlash(x, y, dirx, diry, offset = PLAYER_RADIUS + 3.5, longGun = false) {
     const n = norm(dirx, diry);
     const ox = x + n.x * offset;
     const oy = y + n.y * offset;
-    combat?.shoot(x, y, n.x, n.y, offset, auto);
+    combat?.shoot(x, y, n.x, n.y, offset, longGun);
     if (!combat) addParticle({ kind: "flash", x: ox, y: oy, ttl: 0.06, size: 5, a: Math.atan2(n.y, n.x) });
     for (let i = 0; i < 7; i += 1) {
       const ang = Math.atan2(n.y, n.x) + (rng() * 2 - 1) * degToRad(18);
@@ -1259,9 +1395,12 @@
     if (state.corpses.length > 40) state.corpses.shift();
   }
 
-  function footContact(actor) {
+  function footContact(actor, angle, ally = false) {
+    const snow = villaMode && world.snow &&
+      footprints.plant(actor, angle, actor !== player && !ally, state.time, tuning.footprintAlpha);
+    if (ally && !snow) return;
     audio.steps?.contact(actor, player, world.buildings, scene?.weather?.rainIntensity ?? 0, tuning,
-      (a, b) => hasLineOfSight(a.x, a.y, b.x, b.y, covers));
+      (a, b) => hasLineOfSight(a.x, a.y, b.x, b.y, covers), snow);
   }
 
   function updateStride(dx, dy) {
@@ -1352,7 +1491,8 @@
     const sin = Math.sin(angle);
     // The grip is the pivot. Both hands track local points on the same weapon.
     const handX = -0.8;
-    const handY = loadout && !loadout.held.auto ? lerp(-0.55, 0, release) : lerp(-5, -1.8, release);
+    const held = loadout?.held.definition;
+    const handY = lerp(held?.gripY ?? -5, held?.slot === "secondary" ? 0 : -1.8, release);
     // Draw the magazine out to the left, clear of the helmet.
     const leftX = x + handX * cos - handY * sin - pull * 5.5;
     const leftY = y + handX * sin + handY * cos - pull * 0.4;
@@ -1403,17 +1543,18 @@
       bctx.globalAlpha *= 1 - pose.stow;
       bctx.scale(1, 1 - 0.82 * pose.stow);
     }
-    const pistol = loadout && !loadout.held.auto;
+    const model = loadout?.held.definition.art;
+    const pistol = model === "pistol";
     const muzzle = 5.5 - (loadout?.held.muzzle ?? PLAYER_MUZZLE_OFFSET);
     const art = rig.operator?.weapons;
-    // F2 uses its own weapon slot and pose, with the current round's attachments.
-    const parts = art ? liveRig.loadout : loadout;
-    const extended = art && parts.hasPart("MAG");
+    // During a swap the drawn gun can differ from the one still active.
+    const held = loadout?.held;
+    const extended = art && loadout.hasPart("MAG", held);
     if (art) {
       // Keep the painted muzzle at the ballistic origin through recoil and swaps.
-      const rail = !pistol && (parts.laser || parts.hasPart("OPTIC"));
-      const gun = pistol ? art.pistol : rail ? art.rail : art.smg;
-      const width = pistol ? 2.82 : rail ? 3.65 : 3.27;
+      const rail = model === "smg" && (loadout.hasPart("LASER", held) || loadout.hasPart("OPTIC", held));
+      const gun = rail ? art.rail : art[model];
+      const width = rail ? 3.65 : loadout.held.definition.artWidth;
       rig.operator.drawPart(gun, -width / 2, muzzle - 0.1, width, 1.75 - muzzle);
       if (!pose.empty) {
         const length = extended ? 2.2 : 1.2;
@@ -1424,9 +1565,10 @@
       bctx.fillRect(-0.9, muzzle, 1.8, -muzzle + 1.5);
       bctx.fillRect(-1.2, pistol ? -5 : -6.5, 2.4, pistol ? 5.5 : 7);
       if (loadout && !pistol) {
-        bctx.fillRect(-1.5, -9, 3, 6);
-        bctx.fillStyle = "#595862";
-        bctx.fillRect(-1.1, -8.6, 2.2, 4);
+        const front = model === "akm" ? -11 : -9;
+        bctx.fillRect(-1.5, front, 3, -3 - front);
+        bctx.fillStyle = model === "akm" ? "#914d2b" : "#595862";
+        bctx.fillRect(-1.1, front + 0.4, 2.2, -5 - front);
         bctx.fillStyle = "#24212b";
         for (let y = -8; y < -5; y++) bctx.fillRect(-1.2, y, 2.4, 0.5);
       }
@@ -1439,7 +1581,7 @@
       bctx.fillStyle = pose.empty ? "#131318" : "#888590";
       bctx.fillRect(-1.1, -2.6, 1.6, 1.6);
     }
-    parts?.drawAttachments(bctx, muzzle, pistol, !!art);
+    loadout?.drawAttachments(bctx, muzzle, pistol, !!art);
     bctx.restore();
 
     if (detached) return;
@@ -1471,33 +1613,55 @@
     if (!operator && !playerFrameReady) return false;
     bctx.save();
     bctx.translate(actor.x - camX, actor.y - camY);
-    if (combat && actor.rollT > 0 && !boarded) {
+    const sliding = actor.dodge?.slide && !boarded;
+    if (combat && actor.rollT > 0 && !boarded && !sliding) {
       combat.roll(bctx, actor);
       bctx.restore();
       return true;
     }
-    if ((!combat?.kicking && actor.melee?.kind !== "kick") || boarded || loadout?.switching) {
+    if (sliding) combat.slide(bctx,actor);
+    else if ((!combat?.kicking && actor.melee?.kind !== "kick" && !actor.melee?.move) || boarded || loadout?.switching) {
       if ((actor.stepping || actor.sneaking) && actor.hp > 0) drawPlayerLegs(actor, rig);
       else if (operator) {
         bctx.save();
         bctx.rotate(actor.angle + Math.PI / 2);
-        operator.leg(-1, -1.3, -0.85);
-        operator.leg(1, 1.5, 3.6);
+        if (rig.landing?.bend) {
+          const {bend,brace}=rig.landing;
+          for (const side of [-1,1]) {
+            const foot=(side<0?-.85:3.6)-3*brace;
+            operator.leg(side,(side<0?-1.3:1.5)-6*bend,foot,
+              side*(3+1.8*bend),side*(3.6+2.8*bend),side*.28*bend);
+          }
+        } else {
+          operator.leg(-1, -1.3, -0.85);
+          operator.leg(1, 1.5, 3.6);
+        }
         bctx.restore();
       }
     }
     bctx.globalAlpha = actor.hp <= 0 ? 0.55 : 1;
-    const pose = weaponPose(1 - actor.reloadT / RELOAD_TIME, loadout);
+    const duration = actor.reloadDuration ?? loadout?.active.reloadTime ?? RELOAD_TIME;
+    const pose = weaponPose(1 - actor.reloadT / duration, loadout);
     if (loadout?.switching && !boarded) {
       bctx.rotate(actor.angle + Math.PI / 2);
       loadout.swapPose(pose);
     } else if (combat && !boarded) combat.pose(bctx, actor, loadout.active, pose);
     else bctx.rotate(actor.angle + Math.PI / 2);
-    if (actor.sneaking && !actor.melee && !actor.aiming && !actor.shootT) {
+    if (!sliding && actor.sneaking && !actor.melee && !actor.aiming && !actor.shootT) {
       const step = actor.stepping ? Math.sin(actor.stridePhase * 2 * Math.PI) : 0;
       bctx.translate(0.42 * step, -1.4 - 0.4 * step ** 2);
       bctx.rotate(0.055 * step);
       bctx.scale(0.93, 0.84);
+    }
+    if (rig.landing) {
+      const {bend,reach}=rig.landing;
+      bctx.translate(0,-2*bend);
+      bctx.scale(1,1-.19*bend);
+      pose.leftX+=(-5.6-pose.leftX)*reach;
+      pose.leftY+=(-1.6-pose.leftY)*reach;
+      pose.angle+=.76*reach;
+      pose.x+=2.4*reach;
+      pose.rightX+=2.4*reach;
     }
     const sleeve = operator?.sleeve ?? drawSleeve;
     pose.leftWrist = sleeve(-1, pose.leftX, pose.leftY, pose.pouch);
@@ -1505,6 +1669,7 @@
     if (operator) {
       operator.torso();
       operator.head();
+      soldier?.rim(bctx, "#bdeaffb8", 5.6, 1.95, -.75, .1);
     } else {
       bctx.drawImage(playerFrame, -PLAYER_SPRITE_SIZE / 2, -PLAYER_MUZZLE_OFFSET,
         PLAYER_SPRITE_SIZE, PLAYER_SPRITE_SIZE);
@@ -1518,9 +1683,9 @@
     return true;
   }
 
-  function directView(x, y) {
+  function directView(x, y, near = tuning.near) {
     return (sight && Math.hypot(x - player.x, y - player.y) <= tuning.clear) ||
-      inPlayerVision(x, y);
+      inPlayerVision(x, y, near);
   }
 
   function isVisibleToPlayer(x, y) {
@@ -1533,19 +1698,21 @@
       hasLineOfSight(player.x, player.y, x, y, covers);
   }
 
-  function isExploredAt(x, y) {
+  function isExploredAt(x, y, includeTeam = true) {
     const cx = Math.floor(x / EXPLORE_CELL);
     const cy = Math.floor(y / EXPLORE_CELL);
     if (cx < 0 || cy < 0 || cx >= EXP_W || cy >= EXP_H) return false;
-    return explored[cy * EXP_W + cx] === 1;
+    const source = explored[cy * EXP_W + cx];
+    return source === PERSONAL_TERRAIN || (includeTeam && source === SHARED_TERRAIN);
   }
 
   function enemyShotTier(enemyX, enemyY) {
-    // Revealing a shooter must not upgrade the accuracy of its following shots.
-    if (directView(enemyX, enemyY) && hasLineOfSight(player.x, player.y, enemyX, enemyY, covers)) {
+    // Extra scouting distance and gunshot reveals do not upgrade enemy accuracy.
+    if (directView(enemyX, enemyY, combatTuning.near) && hasLineOfSight(player.x, player.y, enemyX, enemyY, covers)) {
       return SHOT_TIER_VISIBLE;
     }
-    if (isExploredAt(enemyX, enemyY) && hasLineOfSight(player.x, player.y, enemyX, enemyY, covers)) {
+    // A teammate's map update must not improve an enemy's aim or damage.
+    if (isExploredAt(enemyX, enemyY, false) && hasLineOfSight(player.x, player.y, enemyX, enemyY, covers)) {
       return SHOT_TIER_GREY;
     }
     return SHOT_TIER_PERCEPTION;
@@ -1567,24 +1734,6 @@
     const dy = worldY - player.y;
     const v = norm(dx, dy);
     return { x: v.x, y: v.y, dx, dy };
-  }
-
-  function nearestEnemy(range, eligible) {
-    let best = null;
-    let bestD2 = range * range;
-    for (let i = 0; i < state.enemies.length; i += 1) {
-      const e = state.enemies[i];
-      if (e.hp <= 0) continue;
-      const dx = e.x - player.x;
-      const dy = e.y - player.y;
-      const d2 = dx * dx + dy * dy;
-      if (d2 < bestD2 && eligible(e, dx, dy, Math.sqrt(d2)) &&
-          hasLineOfSight(player.x, player.y, e.x, e.y, covers)) {
-        bestD2 = d2;
-        best = e;
-      }
-    }
-    return best;
   }
 
   function collectFile(file) {
@@ -1615,11 +1764,11 @@
     return bestIdx;
   }
 
-  function inPlayerVision(wx, wy) {
+  function inPlayerVision(wx, wy, near) {
     const dx = wx - player.x;
     const dy = wy - player.y;
     const dist = Math.hypot(dx, dy);
-    if (dist > tuning.near) return false;
+    if (dist > near) return false;
     const dir = { x: Math.cos(player.angle), y: Math.sin(player.angle) };
     const a = angleBetween(dir.x, dir.y, dx, dy);
     return a <= degToRad(tuning.fov) * 0.5;
@@ -1653,7 +1802,20 @@
     }
     nx = clamp(nx, r, MAP_W - r);
     ny = clamp(ny, r, MAP_H - r);
-    if (villaMode) return world.summit.constrain(x, y, nx, ny, r);
+    if (!villaMode) return {x:nx,y:ny};
+    ({x:nx,y:ny} = world.summit.constrain(x, y, nx, ny, r));
+    // Missing road is impassable to feet, but leaves fire and sight unobstructed.
+    const gap = world.pass.gap;
+    if (gap) {
+      if (y > gap.y-r && y < gap.y+gap.h+r) {
+        if (x <= gap.x-r) nx = Math.min(nx,gap.x-r);
+        if (x >= gap.x+gap.w+r) nx = Math.max(nx,gap.x+gap.w+r);
+      }
+      if (nx > gap.x-r && nx < gap.x+gap.w+r) {
+        if (y <= gap.y-r) ny = Math.min(ny,gap.y-r);
+        if (y >= gap.y+gap.h+r) ny = Math.max(ny,gap.y+gap.h+r);
+      }
+    }
     return { x: nx, y: ny };
   }
 
@@ -1677,6 +1839,8 @@
 
   function patrolPathOpen(x, y, point, pad = ENEMY_RADIUS + 1) {
     if (villaMode) {
+      const gap = world.pass.gap;
+      if (gap && raycastRect(x,y,point.x-x,point.y-y,gap,1,pad) !== null) return false;
       const steps = Math.ceil(Math.hypot(point.x - x, point.y - y) / 6) || 1;
       for (let i = 0; i <= steps; i++) {
         if (world.summit.distance(x + (point.x-x)*i/steps, y + (point.y-y)*i/steps) < pad) return false;
@@ -1726,18 +1890,139 @@
       e.angle = duty.angle;
       e.duty = { ...duty, index: 0 };
     }
+    armory?.equip(e, tuning);
+  }
+
+  function resetAirfield() {
+    mission.airfield = !vipTeam || mission.airfieldLost || mission.siege ? null : window.villaAirfield.defense(world, mulberry32(world.seed ^ 0x714d),
+      patrolPlan, duty => addEnemy(duty.home.x, duty.home.y, -1, duty));
+  }
+
+  function sabotage(point, label) {
+    point.destroyedAt = state.time;
+    vipTeam.plan.escapePlanner.invalidate();
+    vipTeam.changed = true;
+    window.villaVip.warn(vipTeam,null,null,tuning,radio);
+    if (!mission.siege) {
+      mission.airfield = null;
+      alertness.lockdown();
+      mission.siege = window.villaAirfield.siege(world, mulberry32(world.seed ^ 0x74ce),
+        patrolPlan, duty => addEnemy(duty.home.x, duty.home.y, -1, duty));
+      radio.send("urgent","最高警戒！敌军将持续增援爆炸区域。");
+    }
+    mission.siege.join(point,label);
+    patrolPlan.invalidate();
+  }
+
+  function collapseBridge() {
+    const p = world.pass;
+    p.destroyed = true;
+    p.gap = {x:p.x-p.width/2-5,y:p.y-20,w:p.width+10,h:40};
+    // Keep survivors and downed squadmates on the nearest intact lip.
+    for (const a of [...(allies?.team ?? [player]), ...state.enemies]) {
+      const r = a===player ? PLAYER_RADIUS : ENEMY_RADIUS;
+      if (Math.abs(a.x-p.x)<p.gap.w/2+r && Math.abs(a.y-p.y)<p.gap.h/2+r)
+        a.y = p.y+(a.y>p.y?1:-1)*(p.gap.h/2+r+2);
+      if (a.duty && !a.party) a.duty.path = null;
+    }
+    sabotage(p,"公路桥");
+    radio.send("urgent","公路桥已炸断，山路中断。");
+    if (mission.vipKilled) refreshPickups();
+  }
+
+  function pickupRadius(point) {
+    // Even at the minimum debug setting the call ring must reach the cabin door.
+    return !point.sled && !point.road && !world.helicopter.cleared ? Math.max(tuning.pickupRadius, world.pickupAccess.y-world.pickup.y) : tuning.pickupRadius;
+  }
+
+  function refreshPickups() {
+    const current = mission.extract;
+    const available = [world.pickup, world.roadPickup].filter(p =>
+      p.road ? !world.pass.destroyed : !world.helicopter.destroyed);
+    if (!available.length) available.push({...world.sled,id:"S1",sled:true});
+    mission.pickups = available.map(p => mission.pickups.find(ex => ex.id === p.id) ?? {
+      ...p, phase:p.sled?"sled":"return", active:true, tLeft:Infinity, approach:0, held:0,
+      secured:!p.road && !p.sled && mission.airfield?.phase==="secured", radius:pickupRadius(p),
+    });
+    // A pending call survives damage to the other route. Never transfer an
+    // in-progress arrival or its countdown to a different vehicle.
+    if (current && !mission.pickups.includes(current)) {
+      current.active = false;
+      extractionView.resetPickup();
+      if (!current.road) audio.voices?.cancelPickup();
+      if (current.phase !== "return") radio.send("urgent", "接应路线已中断，本次呼叫取消。");
+    }
+    mission.extract = mission.pickups.includes(current) ? current : mission.pickups[0] ?? null;
+    mission.extractReady = !!mission.extract;
+    if (mission.extract.sled && current!==mission.extract) {
+      radio.send("urgent","机场和公路桥均已毁。前往金色 S1 坡口，按 E 展开雪橇撤离。");
+    }
+  }
+
+  function pickupOptions() {
+    return villaMode && mission.extract.phase==="return" ? mission.pickups : [mission.extract];
+  }
+
+  function resolveVillaTarget(dt, camX, camY) {
+    if (!vipTeam || state.gameOver) return;
+    if (world.helicopter.destroyed && !mission.airfieldLost) {
+      sabotage(world.pickup,"机场");
+      mission.airfieldLost = true;
+      mission.airfield = null;
+      radio.send("urgent", "私人直升机已被炸毁，机场无法接应。");
+      tactics.notice("机场已毁");
+      if (mission.vipKilled) refreshPickups();
+    }
+    const team = allies?.team ?? [player];
+    const hidden = p => !sight.inside(p, camX, camY, -24) && !visibleBySight(p.x,p.y) &&
+      team.every(a => a.hp <= 0 || Math.hypot(a.x-p.x,a.y-p.y) > 315);
+    mission.siege?.tick(dt,state.enemies,tuning,hidden,radio);
+    if (mission.vipKilled) return;
+    if (vipTeam.phase === "escaped") {
+      mission.vipEscaped = true;
+      state.win = false;
+      state.gameOver = true;
+    } else if (vipTeam.vip.hp <= 0) {
+      mission.vipKilled = true;
+      tactics.notice("VIP 已击毙", 2);
+      if (vipTeam.phase==="drive") {
+        vipTeam.stopped={...vipTeam.vehicle,x:vipTeam.vip.x,y:vipTeam.vip.y};
+        vipTeam.vehicle=null;
+      }
+      refreshPickups();
+      // The VIP kill ends early-capture waves only. Sabotage persists.
+      mission.airfield = null;
+    } else if (mission.airfield) {
+      mission.airfield.tick(dt, state.enemies, team, tuning, hidden, radio, mission.charges?.mounting);
+    }
   }
 
   function deployVip(reset = false) {
-    if (reset) redraw();
+    mission.pickups = [];
     if (reset) {
+      redraw();
+      if (mission.extract) {
+        extractionView.resetPickup();
+        mission.extract = null;
+        mission.extractReady = false;
+      }
       planVip(world);
       for (const e of state.enemies) if (e.party) sight.shots.delete(e.id);
       state.enemies = state.enemies.filter(e => !e.party);
       state.corpses = state.corpses.filter(body => !body.party);
     }
     for (const d of world.vipPlan?.members ?? []) addEnemy(d.home.x, d.home.y, -1, d);
+    mission.vipActive = !!world.vipPlan;
+    if (reset && !mission.vipActive) {
+      mission.charges = null;
+      delete tactics.count.c4;
+    } else if (reset && !mission.charges) setupCharges();
+    mission.vipEscaped = false;
+    mission.vipKilled = false;
+    mission.airfieldLost = !!world.helicopter.destroyed;
     vipTeam = window.villaVip.start(world.vipPlan, state.enemies, tuning, mulberry32(world.seed ^ 0x2345));
+    if (!vipTeam) extractionView.finishArrival();
+    if (reset && (!vipTeam || !mission.airfield)) resetAirfield();
   }
 
   function redeploy() {
@@ -1753,6 +2038,7 @@
     sight.shots.clear();
     world.guards = window.villaGuards.deploy(world, tuning, rng, raycastRect, player);
     for (const d of world.guards) addEnemy(d.home.x, d.home.y, -1, d);
+    if (!mission.extract) resetAirfield();
   }
 
   function spawnEnemy() {
@@ -1800,7 +2086,7 @@
     const vy = Math.sin(ang) * BULLET_SPEED;
     const b = { owner, x, y, vx, vy, ttl: BULLET_TTL, damage };
     if (meta && typeof meta === "object") Object.assign(b, meta);
-    if (owner === "player" && loadout?.active.auto) {
+    if (owner === "player" && loadout?.active.drift != null) {
       b.drift = loadout.trajectory(ang, BULLET_SPEED, player.aiming ? Math.atan2(diry, dirx) : null);
     }
     state.bullets.push(b);
@@ -1808,13 +2094,15 @@
 
   function playerReload() {
     const gun = loadout?.active ?? player;
-    if (loadout?.switching || player.reloadT > 0) return;
+    if (player.dodge || loadout?.switching || player.reloadT > 0) return;
     if (gun.ammo >= (gun.capacity ?? MAG_SIZE)) return;
     if (gun.reserve <= 0) return;
-    player.reloadT = RELOAD_TIME;
+    // Keep animation, audio and ammo transfer on the same clock across F2 edits.
+    player.reloadDuration = gun.reloadTime ?? RELOAD_TIME;
+    player.reloadT = player.reloadDuration;
     player.reloadPending = true;
     emitSound("reload", player.x, player.y, 0.45, 240);
-    // Preserve the gameplay random sequence while V2 uses fixed-speed clips.
+    // Preserve the gameplay random sequence while V2 synchronizes clips to the reload animation.
     const rate = 0.98 + rng() * 0.04;
     if (!loadout) audio.playAt("load", player.x, player.y, { base: 0.55, radius: 520, rate });
   }
@@ -1824,34 +2112,64 @@
       player.rollT <= 0 && player.reloadT <= 0 && player.interactIdx < 0;
   }
 
-  function silentTarget() {
-    if (!canMelee() || player.knifeCd > 0) return;
-    return nearestEnemy(KNIFE_RANGE, (e, dx, dy, distance) =>
-      e.state === "patrol" && e.aware <= 0.01 && !(e.recognition >= 1) && distance > 0 &&
-      dx * Math.cos(e.angle) + dy * Math.sin(e.angle) >= distance * 0.5);
+  function meleePathClear(e) {
+    if (!portRound) return hasLineOfSight(player.x, player.y, e.x, e.y, covers);
+    return !covers.some(box => segIntersectsRect(player.x, player.y, e.x, e.y, box));
   }
 
-  function startMelee(code, aim) {
-    if (!canMelee()) return;
-    const victim = code === "KeyV" && silentTarget();
-    const grab = !!victim;
-    const kick = !grab;
-    if (kick && (player.kickCd > 0 || player.stamina < KICK_COST)) return;
+  function meleeTarget(aim, forceKick = false) {
+    if (!canMelee()) return null;
     const facing = aim.x || aim.y ? aim : { x: Math.cos(player.angle), y: Math.sin(player.angle) };
-    const target = victim || nearestEnemy(KICK_RANGE,
-      (e, dx, dy, d) => dx * facing.x + dy * facing.y >= d * 0.5);
-    if (!target) return;
-    const dx = target.x - player.x, dy = target.y - player.y;
-    const kind = kick ? "kick" : Math.random() < 0.5 ? "twist" : "knife";
-    const duration = kick ? 0.45 : kind === "twist" ? 0.9 : 0.7;
-    player.melee = { kind, target, grab, duration, age: 0, angle: Math.atan2(dy, dx),
-      distance: Math.hypot(dx, dy), contact: kick ? 0.14 : duration * 0.62 };
+    let best = null;
+    for (const e of state.enemies) {
+      if (e.hp <= 0 || e.down || (e===vipTeam?.vip && vipTeam.vehicle)) continue;
+      const dx = e.x - player.x, dy = e.y - player.y;
+      const distance = Math.hypot(dx, dy);
+      if (portRound ? distance > KICK_RANGE : distance >= KICK_RANGE) continue;
+      const forward = dx * facing.x + dy * facing.y;
+      if (portRound && forward < -1e-9) continue;
+      // Positive dot means the player is behind the target.
+      const dot = dx * Math.cos(e.angle) + dy * Math.sin(e.angle);
+      const behind = distance > 0 && dot >= distance * 0.5 - 1e-9;
+      const silent = behind && !forceKick && player.knifeCd <= 0 &&
+        (portRound ? distance <= KNIFE_RANGE : distance < KNIFE_RANGE) &&
+        e.state === "patrol" && e.aware <= 0.01 && !(e.recognition >= 1);
+      let move = null;
+      if (!silent) {
+        if (player.kickCd > 0 || player.stamina < MELEE_COST) continue;
+        if (portRound && dot > -distance * 0.5 + 1e-9) {
+          if (distance > THROW_RANGE) continue;
+          move = behind ? REAR_THROW : SIDE_THROW;
+        } else if (!portRound && forward < distance * 0.5) continue;
+      }
+      // Classic V prioritizes stealth. V2 always takes the nearest valid target.
+      if (best) {
+        const prioritizeStealth = !portRound && best.silent !== silent;
+        if (prioritizeStealth ? best.silent : best.distance <= distance) continue;
+      }
+      if (!meleePathClear(e)) continue;
+      best = { target: e, distance, silent, move, angle: Math.atan2(dy, dx),
+        side: Math.sign(dx * Math.sin(e.angle) - dy * Math.cos(e.angle)) || 1 };
+    }
+    return best;
+  }
+
+  function startMelee(aim, forceKick) {
+    const choice = meleeTarget(aim, forceKick);
+    if (!choice) return;
+    const { silent, move } = choice;
+    const variants = silent ? ["twist", "knife"] : move?.kinds;
+    const kind = variants ? variants[Math.random() < 0.5 ? 0 : 1] : "kick";
+    const duration = move?.duration ?? (kind === "kick" ? 0.45 : kind === "twist" ? 0.9 : 0.7);
+    player.melee = { ...choice, kind, grab: silent || !!move, duration, age: 0,
+      contact: move ? duration * 0.45 : silent ? duration * 0.62 : 0.14 };
     player.actionLockT = duration;
-    if (kick) {
+    if (silent) player.knifeCd = 1;
+    else {
       player.kickCd = 2;
-      player.stamina -= KICK_COST;
+      player.stamina -= MELEE_COST;
       if (!player.stamina) player.staminaExhaustT = STAMINA_EXHAUST_SECONDS;
-    } else player.knifeCd = 1;
+    }
   }
 
   function updateMelee(dt) {
@@ -1863,27 +2181,59 @@
     const e = m.target;
     if (before >= m.contact || m.age < m.contact || e.hp <= 0) return;
     const dx = e.x - player.x, dy = e.y - player.y;
-    const kick = m.kind === "kick";
-    if (Math.hypot(dx, dy) > (kick ? KICK_RANGE : KNIFE_RANGE) ||
-        !hasLineOfSight(player.x, player.y, e.x, e.y, covers)) return;
+    const range = m.move ? THROW_RANGE : m.silent ? KNIFE_RANGE : KICK_RANGE;
+    if (Math.hypot(dx, dy) > range || !meleePathClear(e)) return;
     m.hit = true;
-    audio.meleeCue?.(m.kind);
-    if (m.grab) {
+    if (portRound && m.kind === "kick") playAction("kick", e);
+    else audio.meleeCue?.(m.kind);
+    if (m.silent) {
       e.hp = 0;
       e.impactAngle = m.angle;
       emitSound("knife_silent", player.x, player.y, 0.08, 80);
       return;
     }
     emitSound("kick", player.x, player.y, 0.55, 260);
-    hurt(e, 5, dx, dy);
-    e.stagger = 1.2;
-    e.knockT = 0.22;
-    e.knockVX = Math.cos(m.angle) * 210;
-    e.knockVY = Math.sin(m.angle) * 210;
+    if (m.move) {
+      hurt(e, Math.max(0, Math.min(m.move.damage, e.hp - 1)), dx, dy);
+      e.stagger = m.move.stun;
+      e.knockT = e.vx = e.vy = 0;
+      // Guide a pulled target past the shoulder instead of onto the player's feet.
+      const sideways = m.kind === "pull" || m.kind === "hipThrow";
+      const fallAngle = m.angle + (sideways ? m.side * Math.PI / 2 : 0);
+      const landing = moveCircleWithCovers(e.x, e.y, ENEMY_RADIUS, 3 * Math.cos(fallAngle), 3 * Math.sin(fallAngle));
+      e.x = landing.x;
+      e.y = landing.y;
+      e.down = e === vipTeam?.vip ? { vip: true, angle: e.angle, age: 0 }
+        : soldier.fall(e, covers, fallAngle);
+      e.down.duration = m.move.stun;
+      playAction("bodyFall", e);
+    } else {
+      hurt(e, 5, dx, dy);
+      e.stagger = 1.2;
+      e.knockT = 0.22;
+      e.knockVX = Math.cos(m.angle) * 210;
+      e.knockVY = Math.sin(m.angle) * 210;
+    }
     e.state = "alert";
     e.investigateX = player.x;
     e.investigateY = player.y;
     e.prepare = e.aimProgress = 0;
+  }
+
+  function playAction(name, actor) {
+    audio.effects?.cue?.(name, actor.x, actor.y, player, tuning);
+  }
+
+  function dodgeSound(actor, slide) {
+    const snow = slide && world.snow && world.onSnow(actor.x, actor.y);
+    playAction(slide ? (snow ? "snowSlide" : "slide") : "roll", actor);
+  }
+
+  function dodgeTrail(x,y,d) {
+    const outdoors = !world.buildings?.some(b=>x>=b.x && x<=b.x+b.w && y>=b.y && y<=b.y+b.h);
+    const weather = scene?.weather ?? villaWeather;
+    const wet = weather?.rainIntensity ?? (["小雨","大雨","雷暴"].includes(tuning.weather) ? 1 : 0);
+    combat.trail(x,y,Math.atan2(-d.y,-d.x),outdoors && wet>0,outdoors && world.snow,d.slide);
   }
 
   function playerRoll(dirx, diry) {
@@ -1893,6 +2243,19 @@
     if (Math.abs(n.x) + Math.abs(n.y) < 0.01) {
       n.x = Math.cos(player.angle);
       n.y = Math.sin(player.angle);
+    }
+    if (portRound) {
+      if (player.rollT>0 || loadout.switching || player.interactIdx>=0) return;
+      const slide = !!(dirx || diry) && (isDown("ShiftLeft") || isDown("ShiftRight")) &&
+        !player.aiming && !input.rmb && player.stamina>0 && player.staminaExhaustT<=0;
+      cancelAim();
+      window.portDodge.begin(player,n,slide,tuning);
+      dodgeSound(player, slide);
+      player.dodgeFlashUntil = state.time + .08;
+      nextPanel = 0;
+      dodgeTrail(player.x,player.y,player.dodge);
+      emitSound("roll",player.x,player.y,.42,220);
+      return;
     }
     player.rollT = 0.34;
     player.rollCd = 0.95;
@@ -1922,20 +2285,27 @@
     if (loadout) loadout.tick(dt, player, input);
     else player.aiming = input.rmb === true;
     const gun = loadout?.active ?? player;
-    const automatic = gun.auto && input.lmb;
-    // Carry fractional frame time only during sustained fire.
-    const overrun = automatic && player.fireCd > 0 ? Math.min(0, player.fireCd - dt) : 0;
+    const automatic = gun.fullAuto && input.lmb;
+    // Preserve fractional frame time across consecutive shots, never across idle time.
+    const clickBuffer = gun.definition?.clickBuffer ?? 0;
+    const bufferedClick = clickBuffer > 0 && input.lmbPressed;
+    const overrun = (automatic || (bufferedClick && dt <= clickBuffer)) && player.fireCd > 0
+      ? Math.min(0, player.fireCd - dt) : 0;
     updateMelee(dt);
-    player.blocking = !player.melee && isDown("KeyF");
+    player.blocking = !portRound && !player.dodge && !player.melee && isDown("KeyF");
 
     if (player.reloadT > 0) {
       player.reloadT = Math.max(0, player.reloadT - dt);
-      if (loadout) audio.syncReload?.(gun.auto, RELOAD_TIME - player.reloadT);
+      if (loadout) audio.syncReload?.(gun.definition, player.reloadT, player.reloadDuration);
     }
     if (player.fireCd > 0) player.fireCd = Math.max(0, player.fireCd - dt);
     if (loadout && player.fireCd < 1e-9) player.fireCd = 0;
+    if (portRound && player.rollCd > 0 && player.rollCd <= dt + 1e-9) {
+      player.dodgeFlashUntil = state.time + .15;
+    }
     if (player.rollCd > 0) player.rollCd = Math.max(0, player.rollCd - dt);
-    if (player.rollT > 0) player.rollT = Math.max(0, player.rollT - dt);
+    if (portRound && player.rollCd < 1e-9) player.rollCd = 0;
+    if (!player.dodge && player.rollT > 0) player.rollT = Math.max(0, player.rollT - dt);
     if (player.invulnT > 0) player.invulnT = Math.max(0, player.invulnT - dt);
     player.actionLockT = player.melee ? player.melee.duration - player.melee.age : 0;
     if (player.knifeCd > 0) player.knifeCd = Math.max(0, player.knifeCd - dt);
@@ -2024,14 +2394,15 @@
     }
 
     const moved = Math.abs(player.vx) + Math.abs(player.vy) > 0.01;
-    const next = moveCircleWithCovers(
+    const dodging = player.dodge;
+    const next = dodging ? window.portDodge.move(player,dt,PLAYER_RADIUS,moveCircleWithCovers,dodgeTrail) : moveCircleWithCovers(
       player.x,
       player.y,
       PLAYER_RADIUS,
       player.vx * dt,
       player.vy * dt
     );
-    if (moved && player.rollT <= 0 && player.stepT <= 0 &&
+    if (moved && !dodging && player.rollT <= 0 && player.stepT <= 0 &&
         (!portRound || next.x !== player.x || next.y !== player.y)) {
       player.stepT = player.sneaking ? 0.45 : 0.25;
       const footVol = player.hugging ? 0.12 : 0.22;
@@ -2045,55 +2416,155 @@
       player.stamina = Math.min(STAMINA_MAX, player.stamina + regen * dt);
     }
 
-    const planted = updateStride(next.x - player.x, next.y - player.y);
+    const planted = !dodging && updateStride(next.x - player.x, next.y - player.y);
+    if (dodging) player.stepping=false;
     player.x = next.x;
     player.y = next.y;
-    if (planted && portRound) footContact(player);
+    if (planted && portRound) footContact(player, player.legAngle);
 
     // Cover hugging removed in favor of sprint on Shift.
 
+    // Resume an empty-magazine reload only after sliding is finished.
+    if (dodging?.reloadAfter && !player.dodge) playerReload();
     // Shooting
     const canShoot = !tactics?.busy && !loadout?.switching &&
-      player.reloadT <= 0 && player.actionLockT <= 0 && player.rollT <= 0 && player.interactIdx < 0;
+      player.reloadT <= 0 && player.actionLockT <= 0 && (player.rollT <= 0 || (player.dodge?.slide && tuning.slideFire)) && player.interactIdx < 0;
     if ((loadout || player.melee) && !canShoot) input.lmbPressed = false;
     if ((input.lmbPressed || automatic) && canShoot) {
-      input.lmbPressed = false;
+      // Keep just one early click until the cooldown expires. Holding never queues another.
+      input.lmbPressed = bufferedClick && gun.ammo > 0 && player.fireCd > 0 && player.fireCd <= clickBuffer;
       if (gun.ammo > 0 && player.fireCd <= 0) {
         player.fireCd = 1 / (gun.rate ?? FIRE_RATE) + overrun;
         gun.ammo -= 1;
-        let spread = loadout ? loadout.spread() : player.aiming ? AIM_SPREAD_DEG : HIP_SPREAD_DEG;
-        if (player.sprinting) spread *= SPRINT_SPREAD_MULT;
+        let spread = loadout ? loadout.spread(player.dodge?.slide) : player.aiming ? AIM_SPREAD_DEG : HIP_SPREAD_DEG;
+        if (player.sprinting && !player.dodge?.slide) spread *= SPRINT_SPREAD_MULT;
         const shotDir = !loadout && player.aiming ? aim : { x: Math.cos(player.angle), y: Math.sin(player.angle) };
         fireBullet("player", player.x, player.y, shotDir.x, shotDir.y, spread, gun.damage ?? BULLET_DAMAGE);
+        loot?.cancel();
+        loadout?.recordShot();
         player.shootT = 0.08;
-        spawnMuzzleFlash(player.x, player.y, shotDir.x, shotDir.y, gun.muzzle ?? PLAYER_MUZZLE_OFFSET, gun.auto);
-        playShot(gun.auto ? "smg" : "pistol", player.x, player.y, 0.96 + rng() * 0.08);
+        spawnMuzzleFlash(player.x, player.y, shotDir.x, shotDir.y, gun.muzzle ?? PLAYER_MUZZLE_OFFSET, gun.slot === "primary");
+        playShot(gun.definition?.shot ?? "pistol", player.x, player.y, 0.96 + rng() * 0.08);
         scheduleShellDrop(player.x, player.y, shotDir.x, shotDir.y);
         emitSound("gun", player.x, player.y, 1.0, 440 * (loadout?.shotRange ?? 1));
         if (!gun.ammo) audio.effects?.play("empty", tuning, 0, 0, { delay: .09 });
-        if (automatic && !gun.ammo) playerReload();
+        if (automatic && !gun.ammo) {
+          if (player.dodge) player.dodge.reloadAfter = true;
+          else playerReload();
+        }
       } else if (gun.ammo <= 0) {
-        playerReload();
+        if (player.dodge) player.dodge.reloadAfter = true;
+        else playerReload();
       }
     }
   }
 
-  function inFireArea(e, camX, camY) {
+  function barrelInLane(a, target) {
+    return props?.items.some(b => b.kind === "barrels" && !b.used &&
+      segmentCircleHit(a, target.x - a.x, target.y - a.y, b, 10) <= 1);
+  }
+
+  function allyShot(a, target) {
+    const dx = target.x - a.x, dy = target.y - a.y;
+    if (barrelInLane(a, target)) return false;
+    const dir = norm(dx, dy);
+    fireBullet("ally", a.x, a.y, dir.x, dir.y, (a.support ? 8 : 6) * (a.entry?.slide ? tuning.aiSpread : 1), 22, { srcId: a.id });
+    spawnMuzzleFlash(a.x, a.y, dir.x, dir.y, soldier.muzzle, true);
+    audio.playAt("smg", a.x, a.y, { base: tuning.smgVolume / 160, radius: 700, rate: a.support ? .92 : 1.03 });
+    emitSound("gun", a.x, a.y, 1, 440, a.id);
+    return true;
+  }
+
+  let combatTuning = debug?.combatSettings() ?? tuning;
+
+  function enemySenses(e) {
+    const fighting = siege || mission.siege || e.combatT > 0 || e.confirmed || e.order ||
+      e.state === "engage" || e.underFire > 0 || e.search?.origin?.rank === 3 ||
+      (e.party && vipTeam && !["routine", "observe"].includes(vipTeam.phase));
+    return fighting ? combatTuning : tuning;
+  }
+
+  function heavySnow() {
+    return villaMode && (scene?.weather?.mode ?? villaWeather?.mode ?? tuning.weather) === "大雪";
+  }
+
+  function outsideRoom(p) {
+    return !world.buildings.some(b => p.x >= b.x && p.x <= b.x+b.w && p.y >= b.y && p.y <= b.y+b.h);
+  }
+
+  function snowRange(senses) {
+    // Snow and patrol are independent limits. Keep the VIP's own viewing range.
+    const base = senses === tuning ? combatTuning.sight : senses.sight;
+    return Math.min(senses.sight, Math.max(60, base * tuning.snowSight / 100));
+  }
+
+  function stepHearing(e, sound, range) {
+    if (range <= 7 || !heavySnow() || !outsideRoom(e) || !outsideRoom(sound)) return range;
+    return Math.max(7, range * tuning.snowHearing / 100);
+  }
+
+  // Prefer a nearby or recently firing opponent. Hold a visible target through
+  // small distance changes so turning and aiming don't restart every frame.
+  function enemyContact(e, halfFov, senses, snow) {
+    let best = null, score = Infinity;
+    for (const actor of allies?.team ?? [player]) {
+      if (actor.hp <= 0) continue;
+      const dx = actor.x - e.x, dy = actor.y - e.y;
+      const d = Math.hypot(dx, dy);
+      if (d > senses.sight) continue;
+      const cost = d - ((actor.id ?? "player") === e.focusId ? 42 : 0) - (actor.shootT > 0 ? 40 : 0);
+      if (cost >= score) continue;
+      const offset = angleBetween(Math.cos(e.angle), Math.sin(e.angle), dx, dy);
+      if (offset > halfFov || !hasLineOfSight(e.x, e.y, actor.x, actor.y, covers) ||
+          tactics?.blocked(e.x, e.y, actor.x, actor.y)) continue;
+      // Keep the original recognition curve: shortening its denominator
+      // would change close contacts as well as distant ones.
+      let recognition = 1;
+      if (snow && d > 60 && outsideRoom(e) && outsideRoom(actor)) {
+        if (d > snowRange(senses)) continue;
+        recognition -= (1 - tuning.snowRecognition / 100) * Math.min(1,(d-60)/120);
+      }
+      score = cost;
+      best = { actor, d, offset, recognition };
+    }
+    return best;
+  }
+
+  function inFireArea(e, camX, camY, actor = player) {
     if (tuning.screenOnly && !sight.inside(e, camX, camY)) return false;
     const range = tuning.circle ? Math.min(tuning.range, tuning.circleRadius) : tuning.range;
-    return Math.hypot(e.x - player.x, e.y - player.y) <= Math.min(range, tuning.sight);
+    return Math.hypot(e.x - actor.x, e.y - actor.y) <= Math.min(range, combatTuning.sight);
+  }
+
+  function markContact(e, kind) {
+    let mark = state.edgeIndicators.find(p => p.id === e.id);
+    if (!mark) {
+      mark = { id: e.id };
+      state.edgeIndicators.push(mark);
+      if (state.edgeIndicators.length > 8) state.edgeIndicators.shift();
+    }
+    Object.assign(mark, { x: e.x, y: e.y, kind, t: .55 });
   }
 
   function updateEnemies(dt, camX = clamp(player.x - BASE_W / 2, 0, MAP_W - BASE_W),
       camY = clamp(player.y - BASE_H / 2, 0, MAP_H - BASE_H)) {
     sight?.tick(dt);
-    const patrols = vipTeam ? state.enemies.filter(e => !e.party) : state.enemies;
-    squads?.tick(dt, patrols, tuning);
+    if (vipTeam) window.villaVip.assignCover(vipTeam, dt, tuning);
+    const patrols = villaMode ? state.enemies.filter(e => !e.party) : state.enemies;
+    squads?.tick(dt, villaMode ? patrols.filter(e => e.duty.kind !== "airfield") : patrols, tuning);
     const cues = villaMode ? patrolPlan.listen(patrols, state.sounds, tuning, searchPlan) : null;
+    const snow = heavySnow();
     let seen = false;
     for (let i = 0; i < state.enemies.length; i += 1) {
       const e = state.enemies[i];
       if (e.hp <= 0) continue;
+      if (e === vipTeam?.vehicle?.driver) continue;
+      if (e === vipTeam?.vip && vipTeam.vehicle) {
+        window.villaVip.travel(vipTeam,dt,radio);
+        continue;
+      }
+      coverPlan?.tickEntry(e, dt);
+      survival?.tickDanger(e,tuning,dt);
       e.shootCd = Math.max(0, e.shootCd - dt);
       e.aware = Math.max(0, e.aware - dt);
       e.patrolWaitT = Math.max(0, e.patrolWaitT - dt);
@@ -2103,7 +2574,10 @@
       e.shootT = Math.max(0, e.shootT - dt);
       e.hitT = Math.max(0, e.hitT - dt);
       e.spotCd = Math.max(0, e.spotCd - dt);
-      if (player.melee?.grab && player.melee.target === e) continue;
+      if (player.melee?.grab && player.melee.target === e && !player.melee.hit) {
+        coverPlan?.cancelEntry(e);
+        continue;
+      }
       if (e.stagger > 0) {
         const travel = Math.min(e.knockT, dt);
         // Keep each push shorter than the collision radius, even at low frame rates.
@@ -2118,73 +2592,93 @@
         e.vx = e.vy = 0;
         e.stagger = Math.max(0, e.stagger - dt);
         e.knockT -= travel;
+        if (e.down) {
+          // Fold back into a standing pose over the final half second.
+          e.down.age = Math.min(soldier.fallTime, (e.down.duration - e.stagger) * 1.5,
+            e.stagger * soldier.fallTime / 0.5);
+          if (e.stagger < 1e-9) e.down = null;
+        }
         continue;
       }
       e.knockT = Math.max(0, e.knockT - dt);
+      if (e.flashT > 0) {
+        e.confirmed = e.recognizing = false;
+        e.recognition = e.prepare = e.aimProgress = 0;
+        e.vx = e.vy = 0;
+        soldier.update(e, 0, 0, dt);
+        continue;
+      }
 
-      // Perception (vision)
-      const dx = player.x - e.x;
-      const dy = player.y - e.y;
-      const d = Math.hypot(dx, dy);
-      const facing = { x: Math.cos(e.angle), y: Math.sin(e.angle) };
       const principal = e === vipTeam?.vip;
-      const visionOk = !principal && d <= tuning.sight;
+      const sentry = e.duty?.kind === "airfield";
       const halfFov = degToRad(ENEMY_FOV_DEG) * 0.5;
-      const offset = angleBetween(facing.x, facing.y, dx, dy);
-      const fovOk = offset <= halfFov;
-      const losOk = hasLineOfSight(e.x, e.y, player.x, player.y, covers) &&
-        !tactics?.blocked(e.x, e.y, player.x, player.y);
-      const contact = visionOk && fovOk && losOk;
-      const aimTime = sight ? window.portDetection.update(e, player, tuning, dt, contact, d, offset / halfFov)
+      e.combatT = Math.max(0, (e.combatT || 0) - dt);
+      const senses = enemySenses(e);
+      if (principal) {
+        const glimpse = enemyContact(e, degToRad(tuning.vipFov) / 2, { sight: tuning.vipSight }, snow);
+        window.villaVip.observe(vipTeam, glimpse, dt, tuning, radio);
+      }
+      const candidate = !principal && enemyContact(e, halfFov, senses, snow);
+      const contact = !!candidate;
+      const opponent = candidate?.actor ?? player;
+      const d = candidate?.d ?? Math.hypot(e.x - player.x, e.y - player.y);
+      const offset = candidate?.offset ?? halfFov;
+      if (contact) {
+        if (e.focusId !== undefined && e.focusId !== (opponent.id ?? "player")) {
+          e.recognition = e.prepare = e.aimProgress = 0;
+        }
+        e.focusId = opponent.id ?? "player";
+      }
+      const aimTime = principal ? null : sight ? window.portDetection.update(e, opponent, senses, dt, contact, d, offset / halfFov, candidate?.recognition)
         : contact ? dt : null;
-      if (!e.party && aimTime !== null) squads?.report(e, player.x, player.y, tuning);
+      e.confirmed = aimTime !== null;
+      if (villaMode && !e.party && e.confirmed) alertness.contact(e,opponent);
+      if (vipTeam && e.party && !principal && (e.confirmed || e.hitT > 0)) {
+        window.villaVip.warn(vipTeam, e, e.confirmed ? opponent : null, tuning, radio);
+      }
+      if (!villaMode && !siege && e.recognizing && e.recognition >= tuning.observeAt / 100) {
+        e.observation = { x: opponent.x, y: opponent.y, rank: 1, kind: "glimpse" };
+      } else if (e.observation) {
+        if (!contact && !siege && !villaMode && !e.search && !e.lastSeen && !e.order) e.lastSeen = e.observation;
+        e.observation = null;
+      }
+      const offscreen = sight ? !sight.inside(e, camX, camY, 0) :
+        Math.abs(e.x - player.x) > BASE_W / 2 - 22 || Math.abs(e.y - player.y) > BASE_H / 2 - 22;
+      if ((e.confirmed || (e.recognizing && tuning.detectionCue)) &&
+          (offscreen || (sight && !isVisibleToPlayer(e.x, e.y)))) {
+        markContact(e, e.confirmed ? "spot" : e.recognition >= tuning.observeAt / 100 ? "observe" : "suspect");
+      }
+      if (!e.party && !sentry && aimTime !== null) squads?.report(e, opponent.x, opponent.y, tuning);
       const previousThreat = e.dodge?.threat;
       const wasReloading = e.ammo?.reload;
-      const response = principal ? null : survival?.step(e, aimTime !== null ? player : null, tactics.flights, tuning, dt);
+      const response = principal ? null : survival?.step(e, aimTime !== null ? opponent : null, tactics.flights, tuning, dt);
       if (e.dodge && e.dodge.threat !== previousThreat) audio.voices?.enemy("E05", e, player, state.time);
       else if (!wasReloading && e.ammo?.reload) audio.voices?.enemy("E04", e, player, state.time);
       const teamMove = !response && e.order && !e.recognizing && !e.shelter ?
-        squads.advance(e, aimTime !== null, aimTime !== null && inFireArea(e, camX, camY), tuning) : null;
-      const maneuver = e.party || e.dodge ? null : coverPlan?.step(e, response?.target ?? (aimTime !== null ? player : null),
-        contact, state.enemies, tuning, p => inFireArea(p, camX, camY), dt, !!response);
+        squads.advance(e, aimTime !== null, aimTime !== null && inFireArea(e, camX, camY, opponent), tuning) : null;
+      const escortCover = e.party && e.rear && !response && !e.regroup && (tuning.aiEnemyRoll || tuning.aiEnemySlide) &&
+        Math.hypot(e.x-vipTeam.vip.x,e.y-vipTeam.vip.y) < tuning.escortLeash;
+      if (e.party && !escortCover) e.shelter = null;
+      const maneuver = (e.party && !escortCover) || sentry || e.dodge ? null : coverPlan?.step(e,
+        response?.target ?? (aimTime !== null ? opponent : null), contact, state.enemies, tuning,
+        p => inFireArea(p, camX, camY, opponent) && (!escortCover ||
+          Math.hypot(p.x-vipTeam.vip.x,p.y-vipTeam.vip.y) <= tuning.escortLeash), dt, !!response);
       const cue = villaMode ? cues.get(e) : !siege && searchPlan?.listen(e, state.sounds, tuning, aimTime !== null);
+      if (!villaMode && (cue?.kind === "gun" || cue?.kind === "blast")) e.combatT = 3;
       if (aimTime !== null) {
         if (searchPlan && !siege) {
           e.search = null;
-          e.lastSeen = { x: player.x, y: player.y, rank: 3 };
+          e.lastSeen = { x: opponent.x, y: opponent.y, rank: 3 };
         }
         seen = true;
         e.state = "engage";
         e.aware = 2.8 + (alertness?.searchTime ?? 0);
-        e.investigateX = player.x;
-        e.investigateY = player.y;
+        e.investigateX = opponent.x;
+        e.investigateY = opponent.y;
 
-        // Offscreen spotting cue: if the enemy is outside the current screen, show an edge arrow.
-        const offscreen = sight ? !sight.inside(e, camX, camY, 0) :
-          Math.abs(dx) > BASE_W * 0.5 - 22 || Math.abs(dy) > BASE_H * 0.5 - 22;
-        if (offscreen) {
-          // Keep the edge indicator "alive" while the enemy is actively seeing the player.
-          let updated = false;
-          for (let k = 0; k < state.edgeIndicators.length; k += 1) {
-            const mark = state.edgeIndicators[k];
-            if (mark.id === e.id) {
-              mark.x = e.x;
-              mark.y = e.y;
-              mark.t = 0.55;
-              updated = true;
-              break;
-            }
-          }
-          if (!updated) {
-            state.edgeIndicators.push({ id: e.id, x: e.x, y: e.y, t: 0.55, kind: "spot" });
-            if (state.edgeIndicators.length > 8) state.edgeIndicators.shift();
-          }
-
-          // Emit an audible callout on a cooldown.
-          if (e.spotCd <= 0) {
-            e.spotCd = 2.6;
-            emitSound("enemy_spot", e.x, e.y, 0.75, 560, e.id);
-          }
+        if (offscreen && e.spotCd <= 0) {
+          e.spotCd = 2.6;
+          emitSound("enemy_spot", e.x, e.y, 0.75, 560, e.id);
         }
       } else if (maneuver) {
         e.state = "engage";
@@ -2199,7 +2693,7 @@
           e.search = null;
           e.lastSeen = { x: info.x, y: info.y, rank: 3 };
         }
-      } else if (e.party) {
+      } else if (e.party || sentry) {
         e.state = "patrol";
         e.lastSeen = null;
       } else if (searchPlan && !siege) {
@@ -2287,14 +2781,20 @@
       let wantsShoot = false;
 
       if (e.duty && e.state !== "patrol") e.duty.resume = true;
-      if (e.party && !e.dodge) {
-        const p = principal ? window.villaVip.advance(vipTeam, dt, tuning) :
+      if (sentry && !e.dodge && aimTime !== null) {
+        speed = 0;
+        wantsShoot = true;
+      } else if (e.party && !e.dodge && !maneuver) {
+        const p = principal ? window.villaVip.advance(vipTeam, dt, tuning, radio, tactics.clearCover) :
           window.villaVip.follow(vipTeam, e, dt, tuning, patrolPathOpen, patrolPlan);
+        if (principal && vipTeam.vehicle) continue;
         tx = p.x;
         ty = p.y;
-        speed = principal ? tuning.vipSpeed : tuning.escortSpeed;
+        const protecting = ["routine","observe"].includes(vipTeam.phase) && vipTeam.security >= (principal ? 3 : 2);
+        speed = protecting || ["gather","prepare","run","board","hold"].includes(vipTeam.phase) ? (principal ? tuning.vipRun : tuning.escortRun) :
+          (principal ? tuning.vipSpeed : tuning.escortSpeed);
         wantsShoot = !principal && aimTime !== null;
-      } else if (response) {
+      } else if (response && (!sentry || e.dodge)) {
         const destination = maneuver || response.point;
         tx = destination.x;
         ty = destination.y;
@@ -2306,8 +2806,14 @@
         speed = ENEMY_ENGAGE_SPEED * tuning.coverSpeed / 100;
         wantsShoot = e.shelter.phase === "fire" && aimTime !== null;
       } else if (e.recognizing) {
-        // Keep patrol and sound memory intact while facing a possible contact.
-        speed = 0;
+        // Coast along the patrol path until the guard stops to observe.
+        if (!villaMode && e.duty && e.state === "patrol" && e.recognition < tuning.observeAt / 100 &&
+            Math.hypot(e.vx, e.vy) > .01 && e.duty.path?.length) {
+          const p = e.duty.path[0];
+          tx = p.x;
+          ty = p.y;
+          speed = ENEMY_WALK_SPEED * .32;
+        } else speed = 0;
       } else if (teamMove) {
         tx = teamMove.x;
         ty = teamMove.y;
@@ -2326,6 +2832,7 @@
       } else if (e.state === "patrol") {
         if (e.duty) {
           const p = patrolPlan.tick(e, dt, tuning, alertness?.level);
+          if (e.duty.retake) speed = ENEMY_ENGAGE_SPEED * 1.5;
           tx = p.x;
           ty = p.y;
         } else if (patrolPoints.length === 0) {
@@ -2359,18 +2866,18 @@
         tx = e.coverT > 0 ? e.coverX : e.investigateX;
         ty = e.coverT > 0 ? e.coverY : e.investigateY;
         speed = ENEMY_ENGAGE_SPEED;
-      } else if (sight && !inFireArea(e, camX, camY)) {
+      } else if (sight && !inFireArea(e, camX, camY, opponent)) {
         // Follow a confirmed contact into the actual viewport, including at map edges.
         const pad = tuning.screenOnly ? tuning.inset + 8 : 0;
-        tx = clamp(player.x, camX + pad, camX + BASE_W - pad);
-        ty = clamp(player.y, camY + pad, camY + BASE_H - pad);
+        tx = clamp(opponent.x, camX + pad, camX + BASE_W - pad);
+        ty = clamp(opponent.y, camY + pad, camY + BASE_H - pad);
         speed = ENEMY_ENGAGE_SPEED;
         e.coverT = 0;
       } else if (e.profile && e.profile.role !== "regular") {
         // Snipers hold a clear lane. Assault and heavy troops advance under fire.
         if (e.profile.distance && d > e.profile.distance) {
-          tx = player.x;
-          ty = player.y;
+          tx = opponent.x;
+          ty = opponent.y;
           speed = ENEMY_ENGAGE_SPEED;
         } else {
           speed = 0;
@@ -2385,12 +2892,12 @@
         // Engage: take cover, shoot, and try to flank.
         speed = ENEMY_ENGAGE_SPEED;
         const flankDist = 220;
-        const toP = norm(player.x - e.x, player.y - e.y);
+        const toP = norm(opponent.x - e.x, opponent.y - e.y);
         const side = { x: -toP.y * e.tacticSide, y: toP.x * e.tacticSide };
-        const desiredX = clamp(player.x + side.x * flankDist - toP.x * 80, 40, MAP_W - 40);
-        const desiredY = clamp(player.y + side.y * flankDist - toP.y * 80, 40, MAP_H - 40);
-        const targetX = e.flankT > 0 ? desiredX : player.x;
-        const targetY = e.flankT > 0 ? desiredY : player.y;
+        const desiredX = clamp(opponent.x + side.x * flankDist - toP.x * 80, 40, MAP_W - 40);
+        const desiredY = clamp(opponent.y + side.y * flankDist - toP.y * 80, 40, MAP_H - 40);
+        const targetX = e.flankT > 0 ? desiredX : opponent.x;
+        const targetY = e.flankT > 0 ? desiredY : opponent.y;
 
         // Occasionally commit to a flank for a couple seconds.
         if (e.flankT <= 0 && rng() < 0.08) {
@@ -2429,13 +2936,20 @@
         e.vy += e.knockVY;
       }
 
-      const next = moveCircleWithCovers(e.x, e.y, ENEMY_RADIUS, e.vx * dt, e.vy * dt);
+      const entryNext = coverPlan?.advanceEntry(e, maneuver, tuning, dt, false, !sentry && !principal);
+      const next = entryNext ?? moveCircleWithCovers(e.x, e.y, ENEMY_RADIUS, e.vx * dt, e.vy * dt);
+      if (entryNext) {
+        e.vx = (next.x-e.x)/(dt || 1);
+        e.vy = (next.y-e.y)/(dt || 1);
+        wantsShoot = !response && !!e.entry?.slide && tuning.aiSlideFire && aimTime !== null;
+      }
       const advanced = next.x !== e.x || next.y !== e.y;
       if (principal) e.walk = advanced ? (e.walk || 0) + Math.hypot(next.x-e.x, next.y-e.y)*.23 : 0;
-      const planted = soldier?.update(e, next.x - e.x, next.y - e.y, dt);
+      const dx = next.x - e.x, dy = next.y - e.y;
+      const planted = soldier?.update(e, dx, dy, dt);
       e.x = next.x;
       e.y = next.y;
-      if (planted) footContact(e);
+      if (planted && !e.entry) footContact(e, Math.atan2(dy, dx));
 
       if (response?.target) {
         e.angle = Math.atan2(response.target.y - e.y, response.target.x - e.x);
@@ -2443,10 +2957,10 @@
         const target = e.shelter.target;
         e.angle = Math.atan2(target.y - e.y, target.x - e.x);
       } else if (wantsShoot) {
-        e.angle = Math.atan2(player.y - e.y, player.x - e.x);
+        e.angle = Math.atan2(opponent.y - e.y, opponent.x - e.x);
       } else if (teamMove) {
         e.angle = Math.atan2(e.order.info.y - e.y, e.order.info.x - e.x);
-      } else if (!maneuver && !(e.party && e.recognizing) && Math.abs(e.vx) + Math.abs(e.vy) > 0.01) {
+      } else if (!maneuver && !e.recognizing && !(e.rear && vipTeam?.threat) && Math.abs(e.vx) + Math.abs(e.vy) > 0.01) {
         e.angle = Math.atan2(e.vy, e.vx);
       }
 
@@ -2459,17 +2973,26 @@
 
       if (e.ammo && (!e.ammo.rounds || e.ammo.reload)) wantsShoot = false;
       if (sight) {
-        const eligible = wantsShoot && inFireArea(e, camX, camY) &&
-          hasLineOfSight(e.x, e.y, player.x, player.y, covers) &&
-          !tactics?.blocked(e.x, e.y, player.x, player.y);
-        wantsShoot = sight.ready(e, aimTime ?? 0, eligible && aimTime !== null);
+        const eligible = wantsShoot && inFireArea(e, camX, camY, opponent) &&
+          hasLineOfSight(e.x, e.y, opponent.x, opponent.y, covers) &&
+          !tactics?.blocked(e.x, e.y, opponent.x, opponent.y);
+        // A quiet visual confirmation must not shorten the port's first aim.
+        const delay = siege || e.combatT > 0 ? combatTuning.readyTime : tuning.readyTime;
+        wantsShoot = sight.ready(e, aimTime ?? 0, eligible && aimTime !== null, delay);
       }
       if (wantsShoot && e.shootCd <= 0 && !(e.order?.pause > 0)) {
-        if (sight || (d < 560 && hasLineOfSight(e.x, e.y, player.x, player.y, covers))) {
-          const tier = enemyShotTier(e.x, e.y);
-          const dir = norm(player.x - e.x, player.y - e.y);
-          let spreadDeg = e.profile?.spread ?? tuning.spread;
-          let damage = e.profile?.damage ?? tuning.damage;
+        if (sight || (d < 560 && hasLineOfSight(e.x, e.y, opponent.x, opponent.y, covers))) {
+          const tier = opponent === player ? enemyShotTier(e.x, e.y) : SHOT_TIER_VISIBLE;
+          const dir = norm(opponent.x - e.x, opponent.y - e.y);
+          const gun = e.weapon;
+          let spreadDeg = gun?.spread ?? e.profile?.spread ?? tuning.spread;
+          let damage = gun?.damage ?? e.profile?.damage ?? tuning.damage;
+          if (gun) {
+            const burst = state.time - gun.lastShot <= 1 / gun.rate + .1;
+            gun.extra = burst ? Math.min(gun.limit, gun.extra + gun.bloom) : 0;
+            gun.lastShot = state.time;
+            if (spreadDeg > 0) spreadDeg += gun.extra;
+          }
           let staminaDamage = 0;
           let rateMult = 1.0;
           let aimX = dir.x;
@@ -2488,7 +3011,8 @@
             aimY = Math.sin(ang);
           }
 
-          e.shootCd = rateMult / (e.profile?.rate ?? tuning.rate);
+          e.shootCd = rateMult / (gun?.rate ?? e.profile?.rate ?? tuning.rate);
+          if (e.entry?.slide) spreadDeg *= tuning.aiSpread;
           fireBullet("enemy", e.x, e.y, aimX, aimY, spreadDeg, damage, {
             tier,
             srcId: e.id,
@@ -2499,10 +3023,10 @@
           if (e.shelter) e.shelter.shots++;
           sight?.reveal(e);
           e.shootT = 0.08;
-          spawnMuzzleFlash(e.x, e.y, aimX, aimY, soldier?.muzzle);
-          playShot("enemy", e.x, e.y, 0.95 + rng() * 0.08);
+          spawnMuzzleFlash(e.x, e.y, aimX, aimY, gun?.muzzle ?? soldier?.muzzle);
+          playShot("enemy", e.x, e.y, 0.95 + rng() * 0.08, gun);
           scheduleShellDrop(e.x, e.y, aimX, aimY);
-          emitSound("enemy_gun", e.x, e.y, 0.85, 420, e.id);
+          emitSound("enemy_gun", e.x, e.y, 0.85, 420 * (gun?.silenced ? 1 - tuning.quietRange / 100 : 1), e.id);
         }
       }
     }
@@ -2510,18 +3034,40 @@
     for (let i = 0; i < state.enemies.length; i += 1) {
       const e = state.enemies[i];
       if (e.hp > 0) continue;
+      if (!e.down) playAction("bodyFall", e);
       if (tasks?.intel?.officer === e) collectFile(tasks.intel);
       extractionView?.recordKill();
       if (e !== vipTeam?.vip) loadout?.drop(e);
       const body = { kind: "body", x: e.x, y: e.y, a: e.angle, ttl: 14 + rng() * 10 };
       if (e.party) body.party = true;
-      if (e === vipTeam?.vip) body.fall = { vip: true, angle: e.angle, age: 0 };
+      if (e.down) {
+        body.fall = e.down;
+        // The weapon now belongs to the drop, even when killed mid-stun.
+        if (e.weapon) {
+          body.fall.duration = 0;
+          body.fall.sprite = null;
+        }
+      } else if (e === vipTeam?.vip) body.fall = { vip: true, angle: e.angle, age: 0 };
       else if (soldier) body.fall = soldier.fall(e, covers);
       state.corpses.push(body);
       spawnBlood(e.x, e.y, -Math.cos(e.angle), -Math.sin(e.angle), 12);
     }
-    alertness?.tick(dt, seen);
-    state.enemies = state.enemies.filter((e) => e.hp > 0);
+    if (villaMode) {
+      const previous = vipTeam?.security ?? alertness.level;
+      let reported;
+      const visible = alertness.transmit(dt,player,radio,point => {
+        reported = point;
+        if (vipTeam?.vip.hp > 0) window.villaVip.report(vipTeam,point);
+      });
+      alertness.tick(dt,visible,mission.airfield?.level);
+      const searchPoint = reported ?? (previous < 2 ? vipTeam?.threat : null);
+      if (searchPoint && alertness.level >= 2 && !mission.siege) {
+        patrolPlan.reinforce(patrols,searchPoint,tuning,searchPlan);
+      }
+      if (vipTeam) window.villaVip.secure(vipTeam,alertness.level,tuning,radio);
+    } else alertness?.tick(dt,seen);
+    state.enemies = state.enemies.filter(e => e.hp > 0 && e !== vipTeam?.vehicle?.driver &&
+      !(e === vipTeam?.vip && vipTeam.phase === "escaped"));
   }
 
   // Return the first intersection as a fraction of this frame's travel.
@@ -2539,15 +3085,32 @@
     return t <= limit ? t : Infinity;
   }
 
+  function flyby(b, dx, dy, stop) {
+    if (!audio.effects || b.owner !== "enemy" || b.heardFlyby || player.hp <= 0) return;
+    // Wait for closest approach so an incoming shot cannot whizz before hitting.
+    const t = ((player.x - b.x) * dx + (player.y - b.y) * dy) / (dx * dx + dy * dy);
+    if (!(t > 0 && t <= 1 && t < stop)) return;
+    const x = b.x + t * dx, y = b.y + t * dy;
+    const gap = Math.hypot(x - player.x, y - player.y);
+    if (gap <= PLAYER_RADIUS + 1.5 || gap > tuning.nearMiss ||
+        !hasLineOfSight(x, y, player.x, player.y, covers)) return;
+    b.heardFlyby = true;
+    audio.effects.cue?.("flyby", x, y, player, tuning);
+  }
+
   function sweepBullet(b, dx, dy) {
     let first = Infinity;
     let surface = null;
     let lowHit = Infinity;
+    let lowSurface = null;
     for (const cover of covers) {
       if (cover.seeThrough && (!cover.low || b.reduced)) continue;
       const t = raycastRect(b.x, b.y, dx, dy, cover, 1, 0);
       if (cover.low) {
-        if (t !== null) lowHit = Math.min(lowHit, t);
+        if (t !== null && t < lowHit) {
+          lowHit = t;
+          lowSurface = cover;
+        }
         continue;
       }
       if (t !== null && t < first) {
@@ -2569,10 +3132,13 @@
     }
     let target = null;
     if (b.owner === "enemy") {
-      const t = segmentCircleHit(b, dx, dy, player, PLAYER_RADIUS + 1.5);
-      if (t < first) {
-        first = t;
-        target = player;
+      for (const actor of allies?.team ?? [player]) {
+        if (actor.hp <= 0) continue;
+        const t = segmentCircleHit(b, dx, dy, actor, (actor === player ? PLAYER_RADIUS : ENEMY_RADIUS) + 1.5);
+        if (t < first) {
+          first = t;
+          target = actor;
+        }
       }
     } else {
       for (const enemy of state.enemies) {
@@ -2584,13 +3150,17 @@
         }
       }
     }
-    if (b.owner === "player" && tuning.useCover && tuning.nearMiss > 0) {
+    if (survival && (tuning.useCover || tuning.dangerEnabled) && tuning.nearMiss > 0) {
       const stop = Math.min(1, first, tuning.lowProtection === 100 ? lowHit : Infinity);
-      for (const enemy of state.enemies) {
-        if (enemy.hp <= 0 || enemy === target || enemy.state !== "engage") continue;
-        const t = segmentCircleHit(b, dx, dy, enemy, tuning.nearMiss, stop);
-        if (t <= stop && hasLineOfSight(b.x + dx * t, b.y + dy * t, enemy.x, enemy.y, covers)) {
-          enemy.underFire = .4;
+      const exposed = b.owner === "enemy" ? allies?.members ?? [] : state.enemies;
+      for (const actor of exposed) {
+        if (actor.hp <= 0 || actor === target || actor === vipTeam?.vip || b.passed?.has(actor)) continue;
+        const t = segmentCircleHit(b, dx, dy, actor, tuning.nearMiss, stop);
+        if (t <= stop && hasLineOfSight(b.x + dx*t,b.y + dy*t,actor.x,actor.y,covers)) {
+          // A slow projectile can stay inside the same warning radius across frames.
+          (b.passed ??= new Set()).add(actor);
+          survival.pressure(actor,b.vx,b.vy,false,tuning);
+          if (tuning.useCover && actor.state === "engage") actor.underFire = .4;
         }
       }
     }
@@ -2600,10 +3170,15 @@
       b.damage = Math.round(b.damage * (1 - tuning.lowProtection / 100));
       if (b.staminaDamage) b.staminaDamage *= 1 - tuning.lowProtection / 100;
       if (!b.damage && !b.staminaDamage) {
+        flyby(b, dx, dy, lowHit);
+        if (lowSurface.kind === "barrier") {
+          audio.effects?.impact(lowSurface.kind, b.x + dx * lowHit, b.y + dy * lowHit, player, tuning);
+        }
         b.ttl = 0;
         return true;
       }
     }
+    if (target !== player) flyby(b, dx, dy, first);
     if (!target && first === Infinity) {
       b.x += dx;
       b.y += dy;
@@ -2623,6 +3198,7 @@
     }
     if (target === player) {
       if (player.invulnT > 0) return true;
+      if (player.dodge && rng() < window.portDodge.evade(player.dodge,dx,dy,tuning)) return true;
 
       const tier = b.tier ?? SHOT_TIER_VISIBLE;
       let damage = b.damage;
@@ -2653,7 +3229,6 @@
           damage = 0;
           staminaDamage = 0;
           fullyBlocked = true;
-          combat?.block(player.x + incoming.x * 8, player.y + incoming.y * 8, Math.atan2(incoming.y, incoming.x));
           emitSound("block", player.x, player.y, 0.2, 160);
         } else {
           damage = Math.floor(damage * 0.35);
@@ -2670,24 +3245,65 @@
 
       hurt(target, damage, b.vx, b.vy, true);
     } else {
-      hurt(target, b.damage, b.vx, b.vy);
+      if (target.entry && rng() < window.portDodge.evade(target.entry.dodge, dx, dy, target.entry)) return true;
+      hurt(target, b.damage, b.vx, b.vy, true);
+      if (dialogue && b.owner !== "enemy" && b.damage > 0) {
+        const shooter = allies.members.find(a => a.id === b.srcId);
+        const witness = allies.members.find(a => a.hp > 0 && a.target === target);
+        if (target.hp <= 0) {
+          if (witness && !allies.members.some(a => a.focus?.id === target.id)) {
+            dialogue.say(witness, shooter === witness ? "kill" + shooter.id : "assist", 1, 4, "kill");
+          }
+        } else if (shooter?.target === target && Math.random() < .25) {
+          dialogue.say(shooter, "hit" + shooter.id, 0, 10, "hit");
+        }
+      }
     }
     return true;
   }
 
+  function expireCasualty(a, fall) {
+    a.down = null;
+    if (a === player) {
+      playerFall = fall;
+      state.gameOver = true;
+    } else {
+      state.corpses.push({kind:"body", x:a.x, y:a.y, a:a.angle, ttl:22, fall});
+      dialogue?.say(allies.members.find(m => m.hp > 0) ?? player, "down" + a.id, 3);
+      radio.send("urgent", a.id + " " + a.name + " 阵亡");
+      rescue?.checkTeam();
+    }
+  }
+
   function hurt(target, damage, vx, vy, shot = false) {
+    if ((target.down || target.protection > 0) && (target === player || allies?.members.includes(target))) return;
+    if (shot && damage > 0 && target.hp > 0) playAction("bodyHit", target);
+    if (damage > 0 && target.aid) rescue?.interrupt(target);
     if (target === player) {
       player.hp -= damage;
       if (damage > 0) {
+        mission.charges?.interrupt();
         tactics?.interrupt();
         player.hitT = 0.18;
+        if (dialogue && player.hp > 0 && player.hp <= PLAYER_MAX_HP * .3) {
+          dialogue.say(allies.members.find(a => a.hp > 0), "critical", 3, 12);
+        }
         if (player.hp > 0) audio.voices?.hit(state.time, player.hp * 100 / PLAYER_MAX_HP,
-          shot && mission.extract?.phase === "hold");
+          shot && mission.extract?.phase === "hold" && !mission.extract.road);
         combat?.hit(player.x, player.y, Math.atan2(vy, vx));
         spawnBlood(player.x, player.y, -vx, -vy, 10);
       }
       if (player.hp <= 0) {
+        if (!playerFall) playAction("bodyFall", player);
         player.hp = 0;
+        if (rescue) {
+          if (tactics.armed) tactics.release(tactics.heldCode, { dx: 0, dy: 0 });
+          clearInput();
+          player.melee = player.dodge = null;
+          player.interactIdx = -1;
+          player.reloadT = player.rollT = player.actionLockT = player.interactT = 0;
+          player.reloadPending = player.blocking = player.sneaking = false;
+        }
         if (soldier && !playerFall) {
           const impactAngle = Math.atan2(vy, vx);
           playerFall = soldier.fall({ ...player, impactAngle }, covers);
@@ -2695,19 +3311,45 @@
           playerFall.muzzle = loadout.held.muzzle;
           playerFall.drawWeapon = () => drawWeapon({ x: 0, y: -5.5, angle: 0 }, true);
         }
-        state.gameOver = true;
+        if (rescue?.down(player,playerFall)) {
+          playerFall = null;
+          rescue.checkTeam();
+        } else state.gameOver = true;
       }
+    } else if (allies?.members.includes(target)) {
+      if (damage <= 0 || target.hp <= 0) return;
+      target.hp = Math.max(0, target.hp - damage);
+      survival.pressure(target,vx,vy,true,tuning);
+      allies.wounded(target, tuning);
+      target.hitT = .16;
+      target.underFire = .5;
+      target.impactAngle = Math.atan2(vy, vx);
+      combat.hit(target.x, target.y, target.impactAngle);
+      spawnBlood(target.x, target.y, vx, vy, 6);
+      if (!target.hp) {
+        playAction("bodyFall", target);
+        coverPlan.cancelEntry(target);
+        target.target = target.shelter = null;
+        const fall = soldier.fall(target,covers);
+        if (rescue?.down(target,fall)) rescue.checkTeam();
+        else expireCasualty(target,fall);
+      } else dialogue?.say(target, "hurt" + target.id, 1, 8, "hurt");
     } else {
       target.hp -= damage;
       if (survival && damage > 0 && (vx || vy)) {
+        survival.pressure(target,vx,vy,true,tuning);
         const incoming = norm(vx, vy);
         target.incoming = { x: target.x - incoming.x * tuning.coverRange, y: target.y - incoming.y * tuning.coverRange };
       }
       if (tuning.useCover && damage > 0) target.underFire = .5;
+      if (target.hp <= 0) coverPlan?.cancelEntry(target);
       if (soldier && target.hp <= 0) target.impactAngle = Math.atan2(vy, vx);
       target.state = "engage";
       target.aware = 2.2;
       target.hitT = 0.16;
+      if (target === vipTeam?.vip && damage > 0 && target.hp > 0) {
+        window.villaVip.warn(vipTeam,target,null,tuning,radio);
+      }
       combat?.hit(target.x, target.y, Math.atan2(vy, vx));
       spawnBlood(target.x, target.y, vx, vy, 8);
     }
@@ -2721,14 +3363,14 @@
           !hasLineOfSight(from.x, from.y, e.x, e.y, covers) ||
           tactics.blocked(from.x, from.y, e.x, e.y)) return false;
       const dx = e.x - from.x, dy = e.y - from.y;
-      return !props.items.some(item => item.kind === "barrels" && !item.used &&
+      return !props?.items.some(item => item.kind === "barrels" && !item.used &&
         segmentCircleHit(from, dx, dy, item, 8) <= 1);
     });
     if (!shot) return;
     const { target, origin, angle } = shot;
     const protectedTarget = covers.some(b => b.low && segIntersectsRect(origin.x, origin.y, target.x, target.y, b));
     const damage = protectedTarget ? Math.round(tuning.gunnerDamage * (1 - tuning.lowProtection / 100)) : tuning.gunnerDamage;
-    if (damage) hurt(target, damage, Math.cos(angle) * BULLET_SPEED, Math.sin(angle) * BULLET_SPEED);
+    if (damage) hurt(target, damage, Math.cos(angle) * BULLET_SPEED, Math.sin(angle) * BULLET_SPEED, true);
     audio.playAt("smg", origin.x, origin.y, { base: tuning.gunnerVolume / 100, radius: 700, rate: 0.91 });
   }
 
@@ -2736,9 +3378,16 @@
     for (const b of state.bullets) {
       if (b.ttl <= 0) continue;
       const travel = Math.min(dt, b.ttl);
-      b.ttl -= dt;
       if (b.drift) loadout.advance(b, travel * b.drift.speed, sweepBullet);
       else sweepBullet(b, b.vx * travel, b.vy * travel);
+      // A collision consumes the round even on its last frame.
+      if (b.ttl <= 0) continue;
+      b.ttl -= dt;
+      if (b.ttl <= 0 && audio.effects && b.x >= 0 && b.x < MAP_W && b.y >= 0 && b.y < MAP_H &&
+          !inWater(b.x, b.y, 0) && (!villaMode || world.summit.distance(b.x, b.y) >= 0)) {
+        const snow = world.snow && world.onSnow(b.x, b.y);
+        audio.effects.impact(snow ? "snow" : "ground", b.x, b.y, player, tuning);
+      }
     }
 
     state.bullets = state.bullets.filter((b) => b.ttl > 0);
@@ -2811,7 +3460,7 @@
     ctx.clip();
   }
 
-  function buildMask(camX, camY) {
+  function buildMask(camX, camY, mctx, BASE_W, BASE_H, planning = false) {
     mctx.clearRect(0, 0, BASE_W, BASE_H);
 
     // Unseen area = black.
@@ -2829,7 +3478,7 @@
     mctx.fillStyle = "rgba(0,0,0,1)";
     for (let cy = cy0; cy <= cy1; cy += 1) {
       for (let cx = cx0; cx <= cx1; cx += 1) {
-        if (explored[cy * EXP_W + cx] !== 1) continue;
+        if (!explored[cy * EXP_W + cx]) continue;
         mctx.fillRect(cx * EXPLORE_CELL - camX, cy * EXPLORE_CELL - camY, EXPLORE_CELL, EXPLORE_CELL);
       }
     }
@@ -2838,17 +3487,54 @@
     mctx.fillStyle = sight ? `rgba(0,0,0,${1 - tuning.brightness / 100})` : "rgba(12,12,14,0.72)";
     for (let cy = cy0; cy <= cy1; cy += 1) {
       for (let cx = cx0; cx <= cx1; cx += 1) {
-        if (explored[cy * EXP_W + cx] !== 1) continue;
+        if (!explored[cy * EXP_W + cx]) continue;
         mctx.fillRect(cx * EXPLORE_CELL - camX, cy * EXPLORE_CELL - camY, EXPLORE_CELL, EXPLORE_CELL);
       }
+    }
+
+    // Rays end at the near edge. Show the solid surface in the same shade as
+    // the ground without treating it or the space behind it as walkable.
+    if (sharedCovers.size) {
+      mctx.save();
+      mctx.translate(-camX, -camY);
+      mctx.beginPath();
+      for (const b of sharedCovers) {
+        if (b.destroyed || b.x + b.w < camX || b.y + b.h < camY ||
+            b.x > camX + BASE_W || b.y > camY + BASE_H) continue;
+        if (b.kind === "tank") {
+          mctx.moveTo(b.x + b.w, b.y + b.h / 2);
+          mctx.arc(b.x + b.w / 2, b.y + b.h / 2, b.w / 2, 0, Math.PI * 2);
+        } else mctx.rect(b.x, b.y, b.w, b.h);
+      }
+      mctx.clip();
+      mctx.clearRect(camX, camY, BASE_W, BASE_H);
+      mctx.fillRect(camX, camY, BASE_W, BASE_H);
+      mctx.restore();
     }
 
     const ox = player.x;
     const oy = player.y;
 
+    // At tactical zoom individual exploration rays have visible gaps.
+    // Fill their continuous footprint, without expanding the live sight cone.
+    if (planning && sight.boundary) {
+      mctx.save();
+      mctx.translate(-camX, -camY);
+      clipPlayerSight(mctx);
+      mctx.clearRect(camX,camY,BASE_W,BASE_H);
+      mctx.fillStyle = "rgba(3,12,20,.50)";
+      mctx.fillRect(camX,camY,BASE_W,BASE_H);
+      mctx.restore();
+    }
+
     // Bright player view (clear) is a FOV wedge, also blocked by cover.
     const nearPts = state.nearPts;
     mctx.save();
+    if (planning) {
+      mctx.translate(-camX,-camY);
+      clipPlayerSight(mctx);
+      mctx.translate(camX,camY);
+    }
     mctx.globalCompositeOperation = "destination-out";
     mctx.fillStyle = "rgba(0,0,0,1)";
     mctx.beginPath();
@@ -2869,6 +3555,14 @@
       mctx.translate(-camX, -camY);
       clipPlayerSight(mctx);
       sight.paint(mctx, "#000000");
+      if (!planning && sight.boundary) {
+        const ambient = mctx.createRadialGradient(ox, oy, 32, ox, oy, 60);
+        ambient.addColorStop(0, "rgba(0,0,0,.76)");
+        ambient.addColorStop(1, "rgba(0,0,0,0)");
+        mctx.fillStyle = ambient;
+        mctx.fillRect(ox - 60, oy - 60, 120, 120);
+        mctx.fillStyle = "#000";
+      }
       mctx.beginPath();
       mctx.arc(ox, oy, tuning.clear, 0, Math.PI * 2);
     } else {
@@ -2878,7 +3572,7 @@
     mctx.restore();
   }
 
-  function drawWorld(camX, camY) {
+  function drawWorld(camX, camY, bctx, BASE_W, BASE_H, scene, wake) {
     if (scene) bctx.clearRect(0, 0, BASE_W, BASE_H);
     else {
       bctx.fillStyle = "#2a2f38";
@@ -3000,7 +3694,7 @@
         if (extractionView) {
           extractionView.pad(bctx, cx, cy, state.time);
           const ex = mission.extract;
-          if (!state.win && (!siege || (ex.phase === "landed" && (!ex.approach || state.gameOver)))) {
+          if (!state.win && ((!siege && !villaMode) || (ex.phase === "landed" && (!ex.approach || state.gameOver)))) {
             extractionView.parked(bctx, cx, cy, state.time, ex);
           }
           continue;
@@ -3077,14 +3771,21 @@
     }
 
     if (villaFloor) bctx.drawImage(villaFloor, -camX, -camY);
+    else if (villaMode) {
+      bctx.save();
+      bctx.translate(-camX,-camY);
+      window.villaArt.ground(bctx,world,true);
+      bctx.restore();
+    }
     const art = villaMode ? window.villaArt : world?.zones && window.portDistrictArt;
     function drawTile(area, paint) {
       bctx.save();
       bctx.translate(area.x - camX, area.y - camY);
       bctx.beginPath();
-      bctx.rect(0, 0, area.w, area.h);
+      const pad = area.overhang ?? 0;
+      bctx.rect(-pad, -pad, area.w + 2*pad, area.h + 2*pad);
       bctx.clip();
-      paint(bctx, area);
+      paint(bctx, area, world?.snow);
       bctx.restore();
     }
     if (world?.harbor) window.portHarbor.draw(bctx, world.harbor, camX, camY, state.time, tuning);
@@ -3093,6 +3794,10 @@
       for (const site of world.sites) for (const cell of site.cells) drawTile(cell.pad, window.portSites.floor);
       if (!villaMode) for (const patch of world.brush ?? []) drawTile(patch, art.cover);
       for (const room of world.buildings) drawTile(room, art.floor);
+      if (villaMode) for (const item of world.furniture) {
+        if (item.destroyed) drawTile(item, art.cover);
+      }
+      if (world?.helicopter?.destroyed) drawTile(world.helicopter, art.cover);
     }
 
     // Covers (colliding objects)
@@ -3100,6 +3805,10 @@
       const c = covers[i];
       const sx = c.x - camX;
       const sy = c.y - camY;
+      if (c.overhang) {
+        drawTile(c, art.cover);
+        continue;
+      }
       if (sx > BASE_W || sy > BASE_H || sx + c.w < 0 || sy + c.h < 0) continue;
 
       // Shadow (adds depth).
@@ -3135,6 +3844,10 @@
 
         bctx.strokeStyle = "rgba(231,236,255,0.14)";
         bctx.strokeRect(sx + 0.5, sy + 0.5, c.w - 1, c.h - 1);
+        if (sight && bctx.canvas === buffer) {
+          bctx.fillStyle = "#fff0caab";
+          bctx.fillRect(sx + 1, sy + .5, c.w - 2, 1);
+        }
       } else if (art) {
         drawTile(c, art.cover);
       } else if (c.kind === "crate") {
@@ -3228,10 +3941,33 @@
     }
     if (art) for (const room of world.buildings) {
       if (!window.portDistrictArt.open(room, player, tuning.roofDistance)) drawTile(room, art.roof);
+      else if (villaMode) {
+        bctx.save();
+        bctx.globalCompositeOperation = "lighter";
+        bctx.globalAlpha = tuning.roomLight / 100;
+        drawTile(room, art.lights);
+        bctx.restore();
+      }
+    }
+    if (villaWeather && world.snow) {
+      bctx.save();
+      bctx.translate(-camX, -camY);
+      bctx.beginPath();
+      bctx.rect(camX, camY, BASE_W, BASE_H);
+      for (const room of world.buildings) {
+        if (window.portDistrictArt.open(room, player, tuning.roofDistance)) bctx.rect(room.x, room.y, room.w, room.h);
+      }
+      bctx.clip("evenodd");
+      villaWeather.flakes(bctx, camX, camY, performance.now() / 1000, false, wake);
+      bctx.restore();
     }
   }
 
   function drawVfx(camX, camY) {
+    if (footprints) {
+      const mode = scene?.weather?.mode ?? villaWeather?.mode ?? tuning.weather;
+      footprints.draw(bctx, camX, camY, BASE_W, BASE_H, state.time, tuning, mode === "大雪", isVisibleToPlayer);
+    }
     // Blood puddles & bodies (treated as "terrain" - visible in explored fog).
     for (let i = 0; i < state.corpses.length; i += 1) {
       const c = state.corpses[i];
@@ -3589,7 +4325,63 @@
     }
   }
 
-  function drawEntities(camX, camY) {
+  function drawEnemyVision(c, camX, camY) {
+    const snow = heavySnow() && outsideRoom(player);
+    c.save();
+    c.translate(-camX, -camY);
+    for (const e of state.enemies) {
+      if (e.hp <= 0 || e.down || e.flashT > 0 || e === vipTeam?.vehicle?.driver ||
+          (e === vipTeam?.vip && vipTeam.vehicle) || !sight.inside(e, camX, camY, 0) ||
+          !isVisibleToPlayer(e.x, e.y)) continue;
+
+      const vip = e === vipTeam?.vip;
+      const senses = vip ? { sight: tuning.vipSight } : enemySenses(e);
+      const color = !e.recognition ? "#ffbf95" : e.recognition < tuning.observeAt / 100 ? "#ffe88b" : "#ff923d";
+      if (player.sneaking && !e.confirmed && senses !== combatTuning && (!vip || vipTeam.phase === "routine" || vipTeam.phase === "observe")) {
+        const half = degToRad(vip ? tuning.vipFov : ENEMY_FOV_DEG) / 2;
+        const range = snow && outsideRoom(e) ? snowRange(senses) : senses.sight;
+        // Cull distant walls once per fan, then clip rays against nearby cover and smoke.
+        const nearby = covers.filter(r => !r.seeThrough && r.x <= e.x + range && r.x + r.w >= e.x - range &&
+          r.y <= e.y + range && r.y + r.h >= e.y - range);
+        const rays = 80;
+        c.beginPath();
+        c.moveTo(e.x, e.y);
+        for (let i = 0; i <= rays; i++) {
+          const angle = e.angle + half * (2 * i / rays - 1);
+          const dx = Math.cos(angle), dy = Math.sin(angle);
+          let d = range;
+          for (const r of nearby) d = raycastRect(e.x, e.y, dx, dy, r, d, 0) ?? d;
+          d = tactics.smokeLimit(e.x, e.y, dx, dy, d);
+          c.lineTo(e.x + dx * d, e.y + dy * d);
+        }
+        c.closePath();
+        c.fillStyle = color + "1f";
+        c.fill();
+        c.strokeStyle = "#30191466";
+        c.lineWidth = 1.8;
+        c.stroke();
+        c.strokeStyle = color + "cc";
+        c.lineWidth = .9;
+        c.stroke();
+      }
+
+      const dx = Math.cos(e.angle), dy = Math.sin(e.angle);
+      const start = soldier.muzzle + 2;
+      c.beginPath();
+      c.moveTo(e.x + dx * start, e.y + dy * start);
+      c.lineTo(e.x + dx * (start + 9), e.y + dy * (start + 9));
+      c.strokeStyle = "#171315b0";
+      c.lineWidth = 2.5;
+      c.stroke();
+      c.strokeStyle = color;
+      c.lineWidth = 1;
+      c.stroke();
+    }
+    c.restore();
+  }
+
+  function drawEntities(camX, camY, inserting) {
+    if (sight && !inserting && !state.win && !player.down) drawEnemyVision(bctx, camX, camY);
     // Bullets (only show when within near vision).
     bctx.fillStyle = COLORS.bullet;
     for (let i = 0; i < state.bullets.length; i += 1) {
@@ -3613,15 +4405,43 @@
     if (tasks) tasks.draw(bctx, camX, camY, isVisibleToPlayer, state.time);
     else drawClassicSafes(camX, camY);
 
+    if (allies && !state.win && !inserting) {
+      for (const a of allies.members) {
+        if (a.down || a.rising) {
+          soldier.drawCasualty(bctx,a,a.x-camX,a.y-camY);
+          continue;
+        }
+        if (a.hp <= 0) continue;
+        if (extractionView.introducing) {
+          const pose = extractionView.deployment(a, player);
+          if (pose) soldier.draw(bctx, { ...a, angle: pose.angle }, pose.x - camX, pose.y - camY, player, pose.stride);
+        } else {
+          soldier.draw(bctx, a, a.x - camX, a.y - camY, player);
+          coverPlan.drawEntry(bctx,a,a.x-camX,a.y-camY,tuning);
+          survival.draw(bctx,a,a.x-camX,a.y-camY,tuning);
+        }
+      }
+    }
+
     // Enemies: not visible outside player vision.
+    const partyLabels = vipTeam && tuning.vipLabels ? [] : null;
     for (let i = 0; i < state.enemies.length; i += 1) {
       const e = state.enemies[i];
       if (!isVisibleToPlayer(e.x, e.y)) continue;
       const sx = e.x - camX;
       const sy = e.y - camY;
-      if (e === vipTeam?.vip) window.villaVip.portrait(bctx, e, sx, sy);
-      else if (soldier) soldier.draw(bctx, e, sx, sy, player);
-      else drawCharacter(camX, camY, e, COLORS.enemy, e.state === "patrol" ? COLORS.enemy : COLORS.enemyAlert);
+      if (e === vipTeam?.vip && vipTeam.vehicle) {
+        window.villaArrival.departure(bctx,vipTeam.vehicle,sx,sy,
+          {pass:world.pass,settings:tuning,cx:camX,cy:camY,time:state.time});
+      }
+      else if (e === vipTeam?.vip) window.villaVip.portrait(bctx, e, sx, sy, (e.down?.age ?? 0) / soldier.fallTime);
+      else if (e.down) soldier.drawFall(bctx, e.down, sx, sy);
+      else if (soldier) {
+        const focus = player.melee?.target === e ? player : allies?.members.find(a => a.id === e.focusId);
+        soldier.draw(bctx, e, sx, sy, focus ?? player);
+        coverPlan.drawEntry(bctx,e,sx,sy,tuning);
+        survival.draw(bctx,e,sx,sy,tuning);
+      } else drawCharacter(camX, camY, e, COLORS.enemy, e.state === "patrol" ? COLORS.enemy : COLORS.enemyAlert);
       if (soldier && e.hp <= 0) continue;
 
       if (tuning.showSquad && e.order) {
@@ -3697,14 +4517,7 @@
         bctx.save();
         bctx.fillStyle = e === vipTeam.vip ? "#ffdb61" : "#72eaff";
         bctx.fillRect(sx-5, sy-15, 10, 2);
-        if (tuning.vipLabels) {
-          bctx.font = "bold 9px sans-serif";
-          bctx.textAlign = "center";
-          bctx.lineWidth = 3;
-          bctx.strokeStyle = "#101822";
-          bctx.strokeText(e.duty.label, sx, sy-27);
-          bctx.fillText(e.duty.label, sx, sy-27);
-        }
+        partyLabels?.push({e,x:sx,y:sy});
         bctx.restore();
       }
       // Enemy HP bar.
@@ -3720,9 +4533,21 @@
       bctx.strokeStyle = "rgba(231,236,255,0.18)";
       bctx.lineWidth = 1;
       bctx.strokeRect(bx + 0.5, by + 0.5, barW - 1, barH - 1);
-      if (sight) window.portDetection.draw(bctx, e, tuning, Math.round(sx), by);
+      if (sight && !(villaMode && alertness.drawCall(bctx,e,Math.round(sx),by))) {
+        window.portDetection.draw(bctx, e, tuning, Math.round(sx), by);
+      }
     }
 
+    if (partyLabels?.length) window.villaVip.labels(bctx,vipTeam,partyLabels,tuning);
+    if (inserting) return;
+    if (player.down || player.rising) {
+      soldier.drawCasualty(bctx,player,player.x-camX,player.y-camY);
+      return;
+    }
+    if (player.aid?.treating) {
+      soldier.draw(bctx,{...player,color:"#8ee9da"},player.x-camX,player.y-camY,player);
+      return;
+    }
     if (playerFall) {
       soldier.drawFall(bctx, playerFall, player.x - camX, player.y - camY);
       return;
@@ -3757,21 +4582,10 @@
       const sx = player.x - camX;
       const sy = player.y - camY;
 
-      // Player HP bar.
-      const hpRatio = clamp(player.hp / PLAYER_MAX_HP, 0, 1);
-      const barW = 22;
-      const barH = 3;
-      const bx = Math.round(sx - barW / 2);
-      const by = Math.round(sy - PLAYER_MUZZLE_OFFSET - 6);
-      bctx.fillStyle = "rgba(0,0,0,0.55)";
-      bctx.fillRect(bx, by, barW, barH);
-      bctx.fillStyle = "rgba(122,162,255,0.95)";
-      bctx.fillRect(bx, by, Math.max(1, Math.floor(barW * hpRatio)), barH);
-      bctx.strokeStyle = "rgba(231,236,255,0.18)";
-      bctx.lineWidth = 1;
-      bctx.strokeRect(bx + 0.5, by + 0.5, barW - 1, barH - 1);
+      if (!portRound) drawPlayerBars(bctx,sx,sy);
 
-      const victim = silentTarget();
+      const choice = meleeTarget(throwAim());
+      const victim = choice?.silent && choice.target;
       if (victim && isVisibleToPlayer(victim.x, victim.y)) {
         bctx.save();
         bctx.translate(Math.round(victim.x - camX), Math.round(victim.y - camY) - 33);
@@ -3781,7 +4595,7 @@
         bctx.font = "bold 11px monospace";
         bctx.textAlign = "center";
         bctx.textBaseline = "middle";
-        bctx.fillText("V", 5, 1);
+        bctx.fillText(MELEE_KEY, 5, 1);
         bctx.translate(-5, 0);
         bctx.rotate(0.6);
         bctx.fillRect(-1, 2, 2, 4);
@@ -3797,7 +4611,7 @@
 
       // Reload ring (animation).
       if (player.reloadT > 0) {
-        const progress = clamp(1 - player.reloadT / RELOAD_TIME, 0, 1);
+        const progress = clamp(1 - player.reloadT / player.reloadDuration, 0, 1);
         state.lastReloadProgress = progress;
         const start = -Math.PI / 2;
         const end = start + Math.PI * 2 * progress;
@@ -3889,16 +4703,17 @@
       const sx = p.x - camX;
       const sy = p.y - camY;
       const alreadyOnscreen = sx >= pad && sy >= pad && sx <= BASE_W - pad && sy <= BASE_H - pad;
-      if (alreadyOnscreen) continue;
+      if (alreadyOnscreen && (!sight || isVisibleToPlayer(p.x, p.y))) continue;
 
       const dx = p.x - player.x;
       const dy = p.y - player.y;
-      const dir = norm(dx, dy);
+      const bearing = Math.round(Math.atan2(dy, dx) * 12 / Math.PI) * Math.PI / 12;
+      const dir = sight ? { x: Math.cos(bearing), y: Math.sin(bearing) } : norm(dx, dy);
       if (dir.x === 0 && dir.y === 0) continue;
 
-      const tx =
+      const tx = Math.abs(dir.x) < 1e-6 ? Infinity :
         dir.x > 0 ? (BASE_W - pad - originX) / dir.x : (pad - originX) / dir.x;
-      const ty =
+      const ty = Math.abs(dir.y) < 1e-6 ? Infinity :
         dir.y > 0 ? (BASE_H - pad - originY) / dir.y : (pad - originY) / dir.y;
       const t = Math.min(tx, ty);
       if (!isFinite(t) || t <= 0) continue;
@@ -3908,8 +4723,8 @@
 
       const alpha = clamp(p.t / 0.55, 0.12, 1);
       bctx.globalAlpha = alpha;
-      bctx.strokeStyle = "rgba(255,209,102,0.95)";
-      bctx.fillStyle = "rgba(255,209,102,0.95)";
+      bctx.strokeStyle = bctx.fillStyle = !sight ? "#ffd166" :
+        p.kind === "spot" ? "#ff6859" : p.kind === "observe" ? "#ffad46" : "#ffe88b";
       bctx.lineWidth = 1;
 
       // Tail line.
@@ -3934,7 +4749,7 @@
 
   function drawHudText() {}
 
-  function drawMinimap(camX, camY) {
+  function drawMinimap(camX, camY, contacts) {
     if (miniDirty) {
       miniBaseCtx.putImageData(miniImage, 0, 0);
       miniDirty = false;
@@ -3980,15 +4795,21 @@
 
     // Extraction point (always visible on minimap once spawned).
     if (mission.extractReady && mission.extract) {
-      const ex = mission.extract.x * scaleX;
-      const ey = mission.extract.y * scaleY;
       const pulse = (Math.sin(state.time * 5) + 1) * 0.5;
-      miniCtx.globalAlpha = 0.6 + pulse * 0.35;
-      miniCtx.fillStyle = "rgba(122,255,180,1)";
-      miniCtx.beginPath();
-      miniCtx.arc(ex, ey, 4.5 + pulse * 1.5, 0, Math.PI * 2);
-      miniCtx.fill();
-      miniCtx.globalAlpha = 1;
+      miniCtx.save();
+      for (const p of pickupOptions()) {
+        const x=p.x*scaleX, y=p.y*scaleY;
+        miniCtx.globalAlpha = 0.6 + pulse * 0.35;
+        miniCtx.fillStyle = p.sled ? "#ffcb58" : p.road ? "#72dbff" : "#7affb4";
+        miniCtx.beginPath();
+        miniCtx.arc(x,y,4.5+pulse*1.5,0,Math.PI*2);
+        miniCtx.fill();
+        if (villaMode) {
+          miniCtx.globalAlpha=1;miniCtx.font="bold 9px monospace";miniCtx.textAlign="center";
+          miniCtx.fillText(p.id,x,y-8);
+        }
+      }
+      miniCtx.restore();
     }
 
     // Enemies (only if visible to player).
@@ -3999,6 +4820,8 @@
       miniCtx.fillRect(e.x * scaleX, e.y * scaleY, 2, 2);
     }
 
+    if (!extractionView?.introducing) allies?.minimap(miniCtx, scaleX, scaleY, contacts);
+    hud?.minimap(miniCtx,scaleX,scaleY);
     // Player marker.
     const px = player.x * scaleX;
     const py = player.y * scaleY;
@@ -4013,6 +4836,59 @@
     miniCtx.stroke();
   }
 
+  function drawPlayerBars(c,sx,sy) {
+    const hpRatio = clamp(player.hp / PLAYER_MAX_HP, 0, 1);
+    const barW = 22;
+    const barH = 3;
+    const bx = Math.round(sx - barW / 2);
+    const by = Math.round(sy - PLAYER_MUZZLE_OFFSET - 6);
+    c.fillStyle = "rgba(0,0,0,0.55)";
+    c.fillRect(bx, by, barW, barH);
+    c.fillStyle = "rgba(122,162,255,0.95)";
+    c.fillRect(bx, by, Math.max(1, Math.floor(barW * hpRatio)), barH);
+    c.strokeStyle = "rgba(231,236,255,0.18)";
+    c.lineWidth = 1;
+    c.strokeRect(bx + 0.5, by + 0.5, barW - 1, barH - 1);
+    if (portRound) drawStamina(c,bx,by+barH+1,barW,2);
+  }
+
+  function drawStamina(c,x,y,w,h) {
+    window.portDodge.staminaBar(c,player,x,y,w,h,clamp(player.stamina/STAMINA_MAX,0,1),
+      STAMINA_EXHAUST_SECONDS,state.time,tuning.dodgeMeter);
+  }
+
+  function drawCombatPanel(c) {
+    c.save();
+    c.scale(2,2);
+    c.textBaseline="middle";
+    c.font="bold 11px monospace";
+    c.fillStyle="#a4c7ff";
+    c.fillText("HP",9,11);
+    c.fillStyle="#263c3c";
+    c.fillRect(39,7,154,8);
+    c.fillStyle="#82acfc";
+    c.fillRect(39,7,154*clamp(player.hp/PLAYER_MAX_HP,0,1),8);
+    c.fillStyle="#81dfba";
+    c.fillText(player.sneaking ? "潜行" : "STA",9,27);
+    drawStamina(c,39,24,154,6);
+    c.textAlign="right";
+    c.fillStyle="#dce9e7";
+    c.fillText(Math.floor(player.hp)+"/"+PLAYER_MAX_HP,270,11);
+    const recovering = tuning.dodgeMeter && (player.dodge || player.rollCd);
+    c.fillText(Math.floor(player.stamina)+(recovering ? "" : "/"+STAMINA_MAX),270,27);
+    if (recovering) {
+      c.fillStyle="#ffdb79";
+      c.fillText(player.dodge ? (player.dodge.slide ? "滑铲" : "翻滚") :
+        (Math.ceil(player.rollCd*10)/10).toFixed(1)+"s",238,27);
+    }
+    c.textAlign="left";
+    c.textBaseline="top";
+    loadout.drawPanel(c, player.reloadT > 0 ? 1-player.reloadT/player.reloadDuration : 0);
+    hearingHud?.drawMeter(c);
+    tactics.drawEquipment(c,mission.charges,tuning.noiseMeter ? 167 : 147);
+    c.restore();
+  }
+
   function drawStatusPanelUi() {
     if (!statusUiCtx || !statusUiCanvas) return;
     const w = statusUiCanvas.width;
@@ -4020,6 +4896,7 @@
     statusUiCtx.clearRect(0, 0, w, h);
     statusUiCtx.imageSmoothingEnabled = false;
 
+    if (loadout) return drawCombatPanel(statusUiCtx);
     statusUiCtx.fillStyle = "rgba(0,0,0,0.35)";
     statusUiCtx.fillRect(0, 0, w, h);
 
@@ -4043,18 +4920,6 @@
     statusUiCtx.fillText("HP", barX, barY - 12);
     statusUiCtx.fillStyle = COLORS.hudMuted;
     statusUiCtx.fillText(`${Math.floor(player.hp)}/${PLAYER_MAX_HP}`, barX + barW + 8, barY - 2);
-
-    if (loadout) {
-      statusUiCtx.fillStyle = "#263044";
-      statusUiCtx.fillRect(barX, 27, barW, 5);
-      statusUiCtx.fillStyle = "#69dcae";
-      statusUiCtx.fillRect(barX, 27, barW * clamp(player.stamina / STAMINA_MAX, 0, 1), 5);
-      statusUiCtx.font = "10px monospace";
-      statusUiCtx.fillText(player.sneaking ? "潜行" : "STA", barX + barW + 8, 25);
-      loadout.drawPanel(statusUiCtx, player.reloadT > 0 ? 1 - player.reloadT / RELOAD_TIME : 0);
-      hearingHud?.drawMeter(statusUiCtx);
-      return;
-    }
 
     // Stamina ring (circle).
     const cx = 240;
@@ -4113,10 +4978,17 @@
     if (!statusLines || !objectiveLines) return;
 
     drawStatusPanelUi();
-    if (radio) return;
+    allies?.panel();
+    if (radio) {
+      hud?.updateTasks(tasks);
+      hud?.updateDistrict(world.zones && tuning.districtLabel ?
+        (villaMode ? window.villaArt : window.portDistrictArt).districtName(world,player) : "");
+      return;
+    }
 
     const lines = [];
-    if (extractionView?.introducing) lines.push("直升机部署中 · 空格跳过");
+    if (extractionView?.introducing) lines.push(extractionView.showingArrival ? "目标抵达 · 空格跳过" :
+      villaMode ? "伞降中 · 空格跳过" : "直升机部署中 · 空格跳过");
     else if (state.gameOver) lines.push("STATE ENDED");
     else lines.push(state.focused ? "STATE ACTIVE (Esc to release mouse)" : "STATE PAUSED (click game)");
 
@@ -4181,7 +5053,135 @@
     nearView = { x, y, angle, fov, near, revision, count: covers.length };
   }
 
+  let flyover = null, replayRequest = 0;
+  async function replayTransport(start) {
+    const request = ++replayRequest;
+    if (flyover) {
+      flyover = null;
+      if (villaMode) document.getElementById("squad-subtitles").hidden = false;
+      audio.ambience?.previewPass(null, tuning);
+      redraw();
+    }
+    if (!start) return;
+    let pass;
+    if (villaMode && start === "supply") {
+      // Preview the real drop animation without spawning supplies in the villa mission.
+      const site = { x: player.x + (player.x < 1000 ? 68 : -68), y: player.y + 54, kind: "ammoBoxes" };
+      const supply = window.createPortAirdrop(site, player, tuning);
+      pass = { supply, pass: () => supply.pass, duration: tuning.airFlyTime + tuning.airDescent + tuning.airSettle };
+    } else {
+      pass = villaMode ? window.villaAirfield.sequence(tuning,mission.drops) : window.portTransport.create(tuning, Math.PI / 5);
+    }
+    await Promise.allSettled([audio.ensure(), audio.ambience?.ready]);
+    if (request !== replayRequest || !debug.opened || document.hidden) return;
+    flyover = { ...pass, start: performance.now(), age: 0 };
+    if (villaMode) document.getElementById("squad-subtitles").hidden = true;
+    redraw();
+  }
+
+  // Use separate cloud depths for the harness and wing, sharing one scratch surface.
+  let jumpRig;
+  function drawJump(target, poses, airborne) {
+    poses.forEach(({x,y,p},i) => {
+      if (!p.visible || (p.h > 0) !== airborne) return;
+      if (!jumpRig) {
+        const surface = document.createElement("canvas");
+        surface.width = surface.height = 288 * INTERNAL_RENDER_SCALE;
+        const context = surface.getContext("2d");
+        context.scale(INTERNAL_RENDER_SCALE,INTERNAL_RENDER_SCALE);
+        context.translate(144,176);
+        jumpRig = {bctx:context, operator:makeOperator(context), boarded:true};
+      }
+      const c = jumpRig.bctx;
+      c.clearRect(-144,-176,288,288);
+      // Loose lines fall behind the harness once the boots are planted.
+      if (!airborne) {
+        window.villaWing.suspension(c,p);
+        window.villaWing.draw(c,p,p.climate);
+      }
+      c.save();
+      const scale = 1+p.h*.45;
+      c.scale(scale,scale);
+      if (i === 0) {
+        drawPlayerSprite(0,0,{x:0,y:0,angle:p.angle,hp:1,reloadT:0,shootT:0},
+          {...jumpRig,loadout,landing:p});
+      } else {
+        const ally = allies.members[i-1];
+        soldier.draw(c,{...ally,angle:p.angle,shootT:0,reload:0,stagger:0,sneaking:false,med:null,landing:p},0,0,null,p.stride);
+      }
+      c.restore();
+      if (p.wing) window.villaWing.harness(c,p);
+      function composite(opacity,blur) {
+        target.save();
+        target.translate(x+p.x,y+p.y);
+        target.globalAlpha = 1-opacity;
+        if (blur > .01) target.filter = "blur("+blur*INTERNAL_RENDER_SCALE+"px)";
+        target.drawImage(c.canvas,-144,-176,288,288);
+        target.restore();
+      }
+      function mist(offset,opacity) {
+        if (opacity <= 0) return;
+        target.save();
+        target.translate(x+p.x+22*Math.sin(p.drift*.06),y+p.y+offset);
+        target.scale(1,.52);
+        const fog = target.createRadialGradient(0,0,0,0,0,86);
+        fog.addColorStop(0,"rgba(218,232,240,.45)");
+        fog.addColorStop(1,"rgba(198,218,235,0)");
+        target.globalAlpha = opacity;
+        target.fillStyle = fog;
+        target.fillRect(-86,-86,172,172);
+        target.restore();
+      }
+      if (!airborne) {
+        composite(0,0);
+        return;
+      }
+      if (p.opacity>0 || p.blur>0) {
+        composite(p.opacity,p.blur);
+        mist(-5,p.opacity);
+        c.clearRect(-144,-176,288,288);
+        target.save();
+        target.translate(x+p.x,y+p.y);
+        window.villaWing.suspension(target,p);
+        target.restore();
+      } else window.villaWing.suspension(c,p);
+      window.villaWing.draw(c,p,p.climate);
+      composite(p.wingOpacity,p.wingBlur);
+      mist(-55,p.wingOpacity);
+    });
+  }
+
   function render(camX, camY) {
+    if (state.win && mission.extract?.sled) {
+      extractionView.drawSled(mctx,player,mission.extract,allies?.members,makeOperator);
+      if (scene) scene.presentArrival(buffer,maskCanvas);
+      else ctx.drawImage(maskCanvas,0,0,canvas.width,canvas.height);
+      if (lastTs >= nextPanel) { updateRightPanel(); nextPanel=lastTs+100; }
+      return;
+    }
+    if (!flyover && extractionView?.showingArrival) {
+      window.villaArrival.draw(mctx, BASE_W, BASE_H, extractionView.prologueAge, state.focused,
+        world, scene?.villaFloor ?? villaFloor, scene?.weather ?? villaWeather, soldier, vipTeam,
+        (c,x,y,focus,roots) => {
+          scene?.drawTrees(c,x,y,focus,roots);
+          villaTrees?.(c,x,y,focus,BASE_W,BASE_H,tuning,roots);
+        });
+      if (scene) scene.presentArrival(buffer,maskCanvas);
+      else ctx.drawImage(maskCanvas,0,0,canvas.width,canvas.height);
+      if (lastTs >= nextPanel) { updateRightPanel(); nextPanel=lastTs+100; }
+      return;
+    }
+    const jump = villaMode && (flyover ? flyover.drops && flyover : extractionView.insertionFlight);
+    const supply = flyover ? flyover.supply : props?.flight;
+    if (flyover?.drops) {
+      camX = flyover.drops[0].x-BASE_W/2;
+      camY = flyover.drops[0].y-BASE_H/2;
+    }
+    const pass = flyover ? flyover.pass(flyover.age) : jump ? extractionView.pass : supply?.pass;
+    if (pass?.shake) {
+      camX = clamp(camX + pass.shake * Math.sin(pass.age * 53), 0, MAP_W - BASE_W);
+      camY = clamp(camY + pass.shake * Math.cos(pass.age * 71), 0, MAP_H - BASE_H);
+    }
     const kick = !state.gameOver && !state.win && tactics?.shake();
     if (kick) {
       camX = clamp(camX + kick.x, 0, MAP_W - BASE_W);
@@ -4194,41 +5194,79 @@
       camX = clamp(camX + Math.cos(strike.angle) * impulse, 0, MAP_W - BASE_W);
       camY = clamp(camY + Math.sin(strike.angle) * impulse, 0, MAP_H - BASE_H);
     }
-    drawWorld(camX, camY);
+    const wake = world.snow ? pass?.wake : undefined;
+    drawWorld(camX, camY, bctx, BASE_W, BASE_H, scene, wake);
+    if (villaMode) window.villaArt.damage(bctx,world,camX,camY,BASE_W,BASE_H,state.time);
+    if (villaMode) window.villaArrival.standby(bctx,world,vipTeam,camX,camY);
+    if (vipTeam?.phase==="board" && vipTeam.vip.hp>0) {
+      window.villaArrival.boarding(bctx,vipTeam,camX,camY);
+    }
+    if (vipTeam?.stopped) {
+      const v=vipTeam.stopped;
+      window.villaArrival.departure(bctx,v,v.x-camX,v.y-camY);
+    }
+    // Root wells stay below tracks and actors even when nearby crowns fade.
+    if (villaMode && world.snow) {
+      scene?.drawTrees(bctx, camX, camY, player, true);
+      villaTrees?.(bctx, camX, camY, player, BASE_W, BASE_H, tuning, true);
+    }
+    if (supply) supply.shadow(bctx, camX, camY, BASE_W, BASE_H);
+    else if (flyover) flyover.paint(bctx, BASE_W, BASE_H, flyover.age, true);
+    else if (jump) jump.paint(bctx, BASE_W, BASE_H, extractionView.introAge, true);
+    mission.charges?.drawWorld(bctx, camX, camY);
     if (!(extractionView && state.win)) drawVfx(camX, camY);
     else combat?.light.fill(0);
     props?.draw(bctx, camX, camY, isVisibleToPlayer, state.time);
-    loadout?.drawSupplies(bctx, camX, camY, isVisibleToPlayer);
-    drawEntities(camX, camY);
+    loadout?.drawSupplies(bctx, camX, camY, isVisibleToPlayer, BASE_W, BASE_H);
+    drawEntities(camX, camY, jump || (flyover?.supply && extractionView.introducing));
+    // Keep shadows and landed characters in the terrain pass. Airborne sprites
+    // must be composited after summitColor (WebGL) or villaSky (Canvas).
+    const jumpers = jump && jump.drops.map((site,i) => {
+      const p = jump.pose(flyover?.age ?? extractionView.introAge,i,BASE_H);
+      const x = site.x-camX, y = site.y-camY;
+      p.wing = jump.wing(p,i);
+      p.climate = scene?.wingClimate ?? [({"晴天":1,"小雪":.91,"大雪":.91,"小雨":.78,"大雨":.68,"雷暴":.55})[tuning.weather] ?? .82,
+        ["小雨","大雨","雷暴"].includes(tuning.weather) ? .5 : 0,0];
+      window.villaWing.shadow(bctx,x,y,p,p.climate);
+      return {x,y,p};
+    });
+    if (jumpers) drawJump(bctx,jumpers,false);
     scene?.drawTrees(bctx, camX, camY, player);
     villaTrees?.(bctx, camX, camY, player, BASE_W, BASE_H, tuning);
-    props?.flight?.descend(bctx, camX, camY, BASE_W, BASE_H);
+    supply?.descend(bctx, camX, camY, BASE_W, BASE_H);
     if (!state.win) tactics?.drawWorld(bctx, camX, camY, isVisibleToPlayer);
 
+    const contacts = allies?.sharedReports(state.enemies);
     // V2 uses these rays only for the minimap. Classic fog needs them every draw.
     if (!scene || lastTs >= nextMap) refreshNearView();
     if (lastTs >= nextMap) {
-      drawMinimap(camX, camY);
+      drawMinimap(camX, camY, contacts);
       nextMap = lastTs + 1000 / 15 - 0.5;
     }
     if (lastTs >= nextPanel) {
       updateRightPanel();
       nextPanel = lastTs + 100 - 0.5;
     }
+    const roadPan = extractionView?.roadPan || 0;
+    const skyTime = state.time + (roadPan || (state.win && mission.extract?.road) ? extractionView.elapsed : 0);
     if (scene) {
       // The V2 fog is composited on the GPU. Reuse the spare mask canvas for the HUD.
       mctx.clearRect(0, 0, BASE_W, BASE_H);
-      drawHud(mctx, camX, camY);
-      scene.render(buffer, maskCanvas, camX, camY, player, state.enemies, isVisibleToPlayer, state.win, combat?.light, sight, extractionView.arrival, tactics, state.time);
+      drawHud(mctx, camX, camY, contacts, jumpers);
+      scene.render(buffer, maskCanvas, camX, camY, player, state.enemies, isVisibleToPlayer, state.win, combat?.light, sight, villaMode && flyover ? {jumpLight:1} : extractionView.arrival, tactics, skyTime, wake, roadPan);
       return;
     }
 
-    if (tuning.fog) {
-      buildMask(camX, camY);
+    if (tuning.fog && !(villaMode && flyover) && roadPan<1) {
+      buildMask(camX, camY, mctx, BASE_W, BASE_H);
+      bctx.save();
+      if (villaMode && extractionView.introducing) bctx.globalAlpha = 1 - extractionView.jumpLight;
+      if (roadPan) bctx.globalAlpha = 1-roadPan;
       bctx.drawImage(maskCanvas, 0, 0, BASE_W, BASE_H);
+      bctx.restore();
     }
-    villaSky?.(bctx, camX, camY, BASE_W, BASE_H, state.time, tuning);
-    drawHud(bctx, camX, camY);
+    villaSky?.(bctx, camX, camY, BASE_W, BASE_H, skyTime, tuning);
+    drawHud(bctx, camX, camY, contacts, jumpers);
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     ctx.imageSmoothingEnabled = false;
     ctx.drawImage(
@@ -4244,31 +5282,58 @@
     );
   }
 
-  function drawHud(bctx, camX, camY) {
+  function drawHud(bctx, camX, camY, contacts, jumpers) {
+    if (jumpers) drawJump(bctx,jumpers,true);
+    if (flyover?.supply) flyover.supply.fly(bctx, camX, camY, BASE_W, BASE_H);
+    else if (flyover) flyover.paint(bctx, BASE_W, BASE_H, flyover.age);
+    if (villaMode && flyover) return;
+    extractionView?.insertionFlight?.paint(bctx, BASE_W, BASE_H, extractionView.introAge);
+    if (extractionView?.prologueTime && extractionView.insertionFlight && extractionView.introAge < .48) {
+      window.villaArrival.transition(bctx, BASE_W, BASE_H, extractionView.introAge,world.snow);
+    }
     if (extractionView && (state.gameOver || extractionView.introducing)) {
       extractionView.draw(bctx, state, mission, player, camX, camY);
       return;
     }
-    props?.flight?.fly(bctx, camX, camY, BASE_W, BASE_H);
+    if (portRound && !player.down && !player.rising && !player.aid?.treating && !playerFall && !jumpers) {
+      drawPlayerBars(bctx, player.x-camX, player.y-camY);
+    }
+    allies?.markers(bctx, camX, camY, tuning.showAllyAI, contacts);
+    if (!flyover) props?.flight?.fly(bctx, camX, camY, BASE_W, BASE_H);
     extractionView?.drawSupport(bctx, mission.extract, state.time, player, camX, camY);
     debug?.draw(bctx, lastTs, player, state, covers, camX, camY, PLAYER_RADIUS, ENEMY_RADIUS, profile.label);
     // Hearing rings are drawn on top (they should be visible even in grey/black areas).
     if (hearingHud) hearingHud.draw(bctx, camX, camY, BASE_W, BASE_H);
     else drawHearingPings(camX, camY, bctx);
     alertness?.draw(bctx, BASE_W);
-    if (world?.zones && tuning.districtLabel) (villaMode ? window.villaArt : window.portDistrictArt).label(bctx, world, player, tuning.fps);
+    mission.airfield?.draw(bctx, BASE_W, camX, camY, tuning.airfieldRadius);
     drawEdgeIndicators(camX, camY, bctx);
+    const showingLoot = loot?.draw(bctx, camX, camY, BASE_W, BASE_H);
     loadout?.drawNotices(bctx, player.x - camX, player.y - camY);
     if (tasks) {
-      const nearby = tactics.busy ? -1 : nearestSafe(SAFE_RANGE);
-      if (!tactics.busy && nearby < 0) props.prompt(bctx, camX, camY);
-      tasks.hud(bctx, camX, camY, BASE_W, BASE_H, nearby);
+      const busy = showingLoot || tactics.busy || player.down || player.aid;
+      const target = busy ? null : interactionTarget();
+      if (target?.prop) props.prompt(bctx, camX, camY, target.prop);
+      tasks.hud(bctx, camX, camY, BASE_W, BASE_H, target?.idx ?? -1);
     }
-    tactics?.drawHud(bctx, camX, camY, BASE_H, tactics.held && throwAim());
-    if (loadout && !player.melee && !tactics?.busy && state.focused && !state.gameOver) {
+    tactics?.drawHud(bctx, camX, camY, BASE_H, tactics.held && throwAim(), BASE_W);
+    const top = mission.extract && BASE_W<430 ? 45 : tuning.fps ? 25 : 6;
+    const taskEnd = hud?.drawTasks(bctx,BASE_W,top) ?? top;
+    const vipY=mission.charges?.hud(bctx, BASE_W, BASE_H, tuning.villaGuards && mission.siege?.status(),taskEnd);
+    if (vipTeam) window.villaVip.hud(bctx,BASE_W,vipTeam,vipY);
+    hud?.guide(bctx,camX,camY,BASE_W,BASE_H,isVisibleToPlayer);
+    if (loadout && !player.down && !player.aid && !player.melee && !tactics?.busy && state.focused && !state.gameOver) {
       window.drawPortReticle(bctx, player, camX, camY, INTERNAL_RENDER_SCALE, loadout, raycastToCovers);
     }
     extractionView?.draw(bctx, state, mission, player, camX, camY);
+    rescue?.hud(bctx,camX,camY,BASE_W,BASE_H);
+    if (tactics?.flashLevel && !state.gameOver) {
+      bctx.save();
+      bctx.globalAlpha = Math.min(1, tactics.flashLevel * 1.25) * tuning.flashBrightness / 100;
+      bctx.fillStyle = "#fffef9";
+      bctx.fillRect(0, 0, BASE_W, BASE_H);
+      bctx.restore();
+    }
     if (state.gameOver) {
       bctx.save();
       bctx.fillStyle = "rgba(0,0,0,0.65)";
@@ -4288,6 +5353,19 @@
       clamp(player.y - BASE_H / 2, 0, MAP_H - BASE_H));
   }
 
+  function grenadePress(ev) {
+    if ((tactics?.held !== "frag" && tactics?.held !== "flash") || (ev.button !== 0 && ev.button !== 2)) return false;
+    ev.preventDefault();
+    ev.stopPropagation();
+    if (ev.button === 0) tactics.arm();
+    else tactics.cancel();
+    return true;
+  }
+
+  function releaseThrow(code) {
+    if (tactics.release(code, throwAim())) combat.act("toss", player.angle, 0.42);
+  }
+
   function cancelAim() {
     input.rmb = false;
     if (loadout) {
@@ -4297,12 +5375,51 @@
   }
 
   function pressAim() {
+    if (player.dodge) return;
     if (tuning.aimMode === "单击切换" && input.rmb) cancelAim();
     else input.rmb = true;
   }
 
+  function nearbyExtraction() {
+    return (siege || villaMode) && mission.extract?.active && pickupOptions().find(p =>
+      Math.hypot(player.x - p.x, player.y - p.y) <= (p.radius ?? EXTRACTION_RADIUS));
+  }
+
+  // Share the same priority order between prompts, keydown and a pending hold.
+  function interactionTarget() {
+    const patient = rescue?.nearest();
+    if (patient && rescue.canPay(player, patient)) return { patient };
+    const ex = nearbyExtraction();
+    if (ex?.sled || (ex?.phase === "return" && (!villaMode ||
+        !window.villaAirfield.control(ex, state.enemies, tuning.airfieldRadius).blocked))) return { ex };
+    const idx = nearestSafe(SAFE_RANGE);
+    if (idx >= 0 && !tasks?.locked(mission.safes[idx])) return { idx };
+    const prop = props?.nearest();
+    if (prop && props.usable(prop)) return { prop };
+    // Preserve the original feedback when there is no reachable loot.
+    if (patient) return { patient, fallback: true };
+    if (ex) return { ex, fallback: true };
+    if (idx >= 0) return { idx, fallback: true };
+    return { prop, fallback: true };
+  }
+
+  function canLoot() {
+    return state.focused && !state.gameOver && !extractionView.introducing &&
+      player.hp > 0 && !player.down && !player.rising && !player.aid && !player.melee && !player.dodge &&
+      !player.reloadT && !player.actionLockT && !player.rollT && player.interactIdx < 0 &&
+      !loadout.switching && !input.lmb && !input.lmbPressed && !tactics.busy && !mission.charges?.installing &&
+      interactionTarget().fallback === true;
+  }
+
+  function lootPath(x, y) {
+    return patrolPathOpen(player.x, player.y, { x, y }, 0);
+  }
+
   function clearInput() {
+    loot?.cancel();
+    mission.charges?.interrupt();
     tactics?.cancel();
+    audio.syncRing?.(0);
     audio.stopReload?.();
     input.lmb = false;
     input.lmbPressed = false;
@@ -4310,11 +5427,39 @@
     input.keys.clear();
   }
 
+  function explosionSound(x,y) {
+    audio.effects?.play("grenade", tuning, x, y, { radius: 900, pan: clamp((x - player.x) / 420, -1, 1) });
+  }
+
+  function bounceSound(x, y) {
+    audio.effects?.cue?.("bounce", x, y, player, tuning);
+  }
+
+  function setupCharges() {
+    mission.charges = window.createVillaCharges(world, state, player, tactics, radio, () => tuning, (x,y,bridge,radius) => {
+      explosionSound(x,y);
+      tactics.blast(x,y,radius,120,allies ? state.enemies.concat(allies.members) : state.enemies,
+        hurt,emitSound,true);
+      if (bridge) collapseBridge();
+    });
+  }
+
+  function canInstall() {
+    return !player.down && !player.aid && !player.melee && !player.dodge && !player.reloadT &&
+      !player.actionLockT && !loadout.switching && !tactics.busy && !input.lmb && !input.lmbPressed &&
+      !["KeyW","KeyA","KeyS","KeyD"].some(isDown);
+  }
+
   let aimCamera;
   function restart(preview) {
+    if (resultActions) resultActions.hidden = true;
+    if (deployment) debug.update(deployment, settings => { tuning = settings; });
+    releasedThrow = false;
+    hud?.reset(MAP_W,MAP_H);
     nearView = null;
     redraw();
     audio.voices?.reset();
+    audio.effects?.stop?.();
     playerFall = null;
     aimCamera = window.createPortAimCamera?.();
     if (portRound) {
@@ -4324,9 +5469,15 @@
       scene?.configure(BASE_W, BASE_H, tuning);
     }
     tactics = window.createPortTactics?.(tuning, player, PLAYER_MAX_HP, covers, MAP_W, MAP_H, raycastRect,
-      (x, y, tx, ty) => hasLineOfSight(x, y, tx, ty, covers), computeVisibilityPoints, world.brush);
-    extractionView = window.createPortExtraction?.(BASE_W, BASE_H, EXTRACTION_RADIUS, tuning);
+      (x, y, tx, ty) => hasLineOfSight(x, y, tx, ty, covers), computeVisibilityPoints, world.brush, {
+        teammates: () => allies?.members ?? [],
+        onFlash: (x, y) => audio.effects?.play("grenade", tuning, x, y, {
+          radius: 600, pan: clamp((x - player.x) / 420, -1, 1), duration: .32, rate: 1.45,
+        }),
+      });
+    extractionView = window.createPortExtraction?.(BASE_W, BASE_H, EXTRACTION_RADIUS, tuning, world.drops, world.pass);
     loadout = window.createPortLoadout?.(rng, mulberry32(Date.now() ^ 0x19ab37df), tuning);
+    loot = window.createPortLoot?.(loadout, player, () => tuning, lootPath, canLoot);
     combat = window.createPortCombat?.(mulberry32(0x6d2b79f5), isVisibleToPlayer, playCaseLanding, operator);
     clearInput();
     state.time = 0;
@@ -4341,6 +5492,7 @@
     state.gameOver = false;
     state.win = false;
     explored.fill(0);
+    sharedCovers.clear();
     scene?.resetFog();
     miniExplored.fill(0);
     for (let i = 0; i < MINI_W * MINI_H; i += 1) {
@@ -4358,7 +5510,7 @@
     player.y = playerSpawn.y;
     player.vx = 0;
     player.vy = 0;
-    player.angle = 0;
+    player.angle = villaMode ? Math.PI / 2 : 0;
     operator?.reset();
     player.hp = PLAYER_MAX_HP;
     player.ammo = MAG_SIZE;
@@ -4368,6 +5520,8 @@
     player.fireCd = 0;
     player.rollT = 0;
     player.rollCd = 0;
+    player.dodgeFlashUntil = 0;
+    player.dodge = null;
     player.invulnT = 0;
     player.actionLockT = 0;
     player.melee = null;
@@ -4406,6 +5560,7 @@
     rebuildPatrol();
     if (villaMode) {
       state.spawnT = Infinity;
+      mission.siege = null;
       deployVip();
       for (const d of world.guards) addEnemy(d.home.x, d.home.y, -1, d);
     } else if (portRound) {
@@ -4419,29 +5574,199 @@
       patrolPlan = villaMode ? window.villaGuards.plan(world, patrolPathOpen, rng) :
         window.createPortPatrol(world, patrolPoints, tuning, rng, patrolPathOpen, player, ENEMY_RADIUS);
       survival = window.createPortSurvival(patrolPathOpen,
-        (a, b) => hasLineOfSight(a.x, a.y, b.x, b.y, covers), ENEMY_RADIUS, MAP_W, MAP_H, ENEMY_ENGAGE_SPEED);
+        (a, b) => hasLineOfSight(a.x, a.y, b.x, b.y, covers), ENEMY_RADIUS, MAP_W, MAP_H, ENEMY_ENGAGE_SPEED, {
+          random: mulberry32(world.seed ^ 0x3aa96), move: moveCircleWithCovers, trail: dodgeTrail,
+          actors: () => [player, ...(allies?.members ?? []), ...state.enemies]
+        });
       squads = window.createPortSquads(patrolPlan, patrolPathOpen,
         (a, b) => hasLineOfSight(a.x, a.y, b.x, b.y, covers), MAP_W, MAP_H);
       coverPlan = window.createPortCover(covers, patrolPathOpen, segIntersectsRect,
         (a, b) => hasLineOfSight(a.x, a.y, b.x, b.y, covers) && !tactics.blocked(a.x, a.y, b.x, b.y),
-        ENEMY_RADIUS, MAP_W, MAP_H, ENEMY_ENGAGE_SPEED);
+        ENEMY_RADIUS, MAP_W, MAP_H, ENEMY_ENGAGE_SPEED, {
+          random: mulberry32(world.seed ^ 0x3aa96), move: moveCircleWithCovers, trail: dodgeTrail, onDodge: dodgeSound,
+          actors: () => [player, ...(allies?.members ?? []), ...state.enemies]
+        });
       searchPlan = window.createPortSearch(patrolPlan,
-        (a, b) => hasLineOfSight(a.x, a.y, b.x, b.y, covers), patrolPathOpen);
+        (a, b) => hasLineOfSight(a.x, a.y, b.x, b.y, covers), patrolPathOpen, villaMode ? stepHearing : null);
       if (!villaMode) {
         const mobile = tasks.intel?.officer ?? state.enemies[0];
         for (const e of state.enemies) patrolPlan.assign(e, state.enemies, e === mobile);
       }
     }
-    radio = window.createPortRadio?.(state, mission, player);
+    allies = window.createPortAllies?.({
+      player, soldier, raycastToCovers, planner: patrolPlan, settings: tuning,
+      installing: villaMode ? () => mission.charges?.installing : null,
+      suppressed: () => loadout.hasPart("SUPPRESSOR"),
+      onStep: villaMode ? (actor, angle) => footContact(actor, angle, true) : undefined,
+      say: (...args) => dialogue?.say(...args), onCommand: (...args) => dialogue?.command(...args),
+      cover: coverPlan, survival, shoot: allyShot, barrelInLane,
+      visible: e => isVisibleToPlayer(e.x, e.y),
+      evade: (a, settings, dt) => survival.evade(a, tactics.flights, settings, dt),
+      random: mulberry32((world.seed ?? 1) ^ 0x2b9e05),
+      open: (a, b) => b.x >= 6 && b.y >= 6 && b.x <= MAP_W - 6 && b.y <= MAP_H - 6 &&
+        patrolPathOpen(a.x, a.y, b, ENEMY_RADIUS - .01),
+      move: (a, dx, dy) => moveCircleWithCovers(a.x, a.y, ENEMY_RADIUS, dx, dy),
+      clear: (a, b) => hasLineOfSight(a.x, a.y, b.x, b.y, covers) && !tactics.blocked(a.x, a.y, b.x, b.y),
+      hitTest: (a, b, p, radius) => segmentCircleHit(a, b.x - a.x, b.y - a.y, p, radius) <= 1,
+    });
+    if (villaMode) {
+      resetAirfield();
+      mission.drops = world.drops;
+      allies?.members.forEach((a,i) => Object.assign(a, world.drops[i+1], { following: true, awaitingJoin: true }));
+    }
+    radio = window.createPortRadio?.(state, mission, player, hud?.subtitle);
+    if (villaMode) {
+      mission.charges = null;
+      if (mission.vipActive) setupCharges();
+    }
+    dialogue = allies && window.createSquadDialogue?.(state, mission, player, allies.members, radio, audio.voices);
+    rescue = allies && window.createPortRescue({
+      player, allies, tactics, radio, settings: () => tuning, die: expireCasualty,
+      open: (a,b) => patrolPathOpen(a.x,a.y,b,0),
+      clear: (a,b) => hasLineOfSight(a.x,a.y,b.x,b.y,covers) && !tactics.blocked(a.x,a.y,b.x,b.y),
+      say: (...args) => dialogue?.say(...args),
+    });
     if (villaMode) return;
     props = window.createPortProps?.(world, tuning, player, PLAYER_MAX_HP, loadout, tactics,
       (x, y, tx, ty) => hasLineOfSight(x, y, tx, ty, covers),
-      (x, y, radius, damage) => tactics.blast(x, y, radius, damage, state.enemies, hurt, emitSound),
+      (x, y, radius, damage) => tactics.blast(x, y, radius, damage, allies ? state.enemies.concat(allies.members) : state.enemies, hurt, emitSound),
       radio, mulberry32((world.seed ?? 1) ^ 0xc0ff33), patrolPathOpen);
   }
 
   let lastTs = 0, nextDraw = 0, pendingFrame = false, dirty = true, previewUntil = 0;
   const profile = { logic: 0, ai: 0, vision: 0, draw: 0, frames: 0, start: 0, label: "" };
+
+  const orders = window.createPortOrders?.(toggleOrders);
+  const hud = window.createPortHud?.({player,mission,state,map:minimapCanvas,toggleMark,toggleLog});
+  let restoreLock = false, resumed = false, releasedThrow = false;
+  function lockForCombat() {
+    // Browsers without pointer lock keep the existing absolute aim controls.
+    const fallback = () => {
+      if (state.focused && !orders?.active) canvas.classList.add("cursor-hidden");
+    };
+    if (canvas.requestPointerLock) canvas.requestPointerLock()?.catch(fallback);
+    else fallback();
+  }
+  function tacticalTerrain(surface, x, y) {
+    refreshNearView();
+    const c = surface.getContext("2d");
+    c.save();
+    drawWorld(x, y, c, surface.width, surface.height, null);
+    c.restore();
+    if (tuning.fog) {
+      const mask = document.createElement("canvas");
+      mask.width = surface.width;
+      mask.height = surface.height;
+      buildMask(x, y, mask.getContext("2d"), surface.width, surface.height, true);
+      c.drawImage(mask, 0, 0);
+    }
+    hearingHud.draw(c, x, y, surface.width, surface.height);
+  }
+
+  function orderDestination(a, p, here, facing, kind) {
+    if (here) return { x:a.x, y:a.y, path:[] };
+    const known = q => !tuning.fog || isExploredAt(q.x,q.y) ||
+      (Math.hypot(q.x-player.x,q.y-player.y) <= tuning.far &&
+        hasLineOfSight(player.x,player.y,q.x,q.y,covers) && !tactics.blocked(player.x,player.y,q.x,q.y));
+    const box = covers.find(b => p.x >= b.x-5 && p.x <= b.x+b.w+5 &&
+      p.y >= b.y-5 && p.y <= b.y+b.h+5);
+    const choices = [];
+    // Preview the same nearby cover the moving unit will actually occupy.
+    if (kind === "move" && !box && tuning.useCover) {
+      const course = Math.atan2(p.y - a.y, p.x - a.x);
+      for (const offset of [0, .7, -.7, 1.4, -1.4]) {
+        const dx = Math.cos(course + offset), dy = Math.sin(course + offset);
+        const d = raycastToCovers(p.x, p.y, dx, dy, 28);
+        if (d > 10 && d < 28) choices.push({ x: p.x + dx * (d - 10), y: p.y + dy * (d - 10) });
+      }
+    }
+    if (facing != null && !box) {
+      for (const offset of [0,-.55,.55]) {
+        const dx = Math.cos(facing+offset), dy = Math.sin(facing+offset);
+        const d = raycastToCovers(p.x,p.y,dx,dy,32);
+        if (d > 10 && d < 32) choices.push({x:p.x+dx*(d-10),y:p.y+dy*(d-10)});
+      }
+    }
+    if (box) {
+      const x = clamp(p.x, box.x, box.x+box.w), y = clamp(p.y, box.y, box.y+box.h);
+      for (const q of [{x:box.x-10,y},{x:box.x+box.w+10,y},{x,y:box.y-10},{x,y:box.y+box.h+10}]) {
+        if (Math.hypot(q.x-p.x,q.y-p.y) < 32) choices.push(q);
+      }
+      const cost = q => Math.hypot(q.x-p.x,q.y-p.y) + .4*Math.hypot(q.x-a.x,q.y-a.y);
+      choices.sort((u,v)=>cost(u)-cost(v));
+    } else choices.push(p);
+    for (const q of choices) {
+      if (!known(q)) continue;
+      const path = allies.route(a,q);
+      if (path && path.every(known)) return { ...q, path, snapped:q !== p };
+    }
+    return null;
+  }
+
+  function toggleLog() {
+    if (hud.logOpen) {
+      hud.closeLog();
+      resumeCombat(restoreLock);
+    } else if (!hud.marking && !orders?.active && !debug.opened && !extractionView.introducing) {
+      pauseCombat();
+      hud.openLog(radio);
+    }
+  }
+
+  function toggleMark() {
+    if (hud.logOpen || orders?.active || debug.opened || state.gameOver || extractionView.introducing) return;
+    if (hud.marking) {
+      hud.setMarking(false);
+      resumeCombat(restoreLock);
+      return;
+    }
+    hud.setMarking(true);
+    pauseCombat();
+  }
+
+  function resumeCombat(focused) {
+    if (releasedThrow && !tactics.armed) {
+      tactics.cancel();
+      releasedThrow = false;
+    }
+    if (tuning.aimMode !== "单击切换") cancelAim();
+    state.focused = focused;
+    resumed = true;
+    if (focused) audio.ensure();
+    if (restoreLock && document.pointerLockElement !== canvas) lockForCombat();
+    redraw();
+  }
+
+  function toggleOrders(commit) {
+    if (hud?.paused) return;
+    if (!orders || debug.opened || state.gameOver || extractionView.introducing) return;
+    if (orders.active) {
+      orders.close(commit);
+      if (commit) dialogue?.announce();
+      resumeCombat(true);
+      return;
+    }
+    const enemies = state.enemies.filter(e => e.hp > 0 && isVisibleToPlayer(e.x,e.y));
+    const contacts = allies.sharedReports(state.enemies);
+    const marked = new Set([...enemies, ...contacts].map(e => e.id));
+    const memory = [...allies.seen.values()].filter(r => !marked.has(r.id));
+    orders.open({ settings:tuning, player, allies, rescue, enemies, memory, contacts, time:state.time, paint:tacticalTerrain,
+      destination:orderDestination, width:BASE_W, height:BASE_H, w:MAP_W, h:MAP_H });
+    pauseCombat();
+  }
+
+  function pauseCombat() {
+    loot?.cancel();
+    mission.charges?.interrupt();
+    restoreLock = document.pointerLockElement === canvas || state.focused;
+    audio.pausePlanning?.();
+    state.focused = false;
+    const interacting = isDown("KeyE");
+    input.keys.clear();
+    if (interacting) setDown("KeyE", true);
+    input.lmb = input.lmbPressed = false;
+    if (document.pointerLockElement === canvas) document.exitPointerLock?.();
+  }
 
   function scheduleFrame(resume = false) {
     if (pendingFrame || document.hidden) return;
@@ -4472,6 +5797,8 @@
   }
 
   function frame(ts) {
+    if (orders?.active || hud?.paused) return;
+    if (resumed) { lastTs = ts; resumed = false; }
     const measure = tuning.fps && state.focused && !state.gameOver;
     const started = measure ? performance.now() : 0;
     const wasOver = state.gameOver;
@@ -4487,6 +5814,10 @@
 
     const playing = state.focused && !state.gameOver && !extractionView?.introducing;
     if (playing) {
+      if (releasedThrow && tactics?.armed) {
+        releasedThrow = false;
+        releaseThrow(tactics.heldCode);
+      }
       state.time += dt;
       combat?.update(dt);
       state.spawnT -= dt;
@@ -4496,7 +5827,9 @@
       }
 
       audio.setListener(player.x, player.y);
-      updatePlayer(dt, camX, camY);
+      rescue?.tick(dt, isDown("KeyE") && !["KeyW","KeyA","KeyS","KeyD"].some(isDown));
+      if (!player.down && !player.aid && !state.gameOver) updatePlayer(dt, camX, camY);
+      else player.hitT = Math.max(0,player.hitT-dt);
       operator?.update(player, dt);
       aimCamera?.update(dt, player, BASE_W, BASE_H);
     }
@@ -4509,51 +5842,78 @@
     }
 
     if (playing) {
-      tasks?.tick(dt);
+      if (!player.down) tasks?.tick(dt);
       props?.tick(dt);
-      tactics?.tick(dt, state.enemies, hurt, emitSound, props?.ignite, (x, y) =>
-        audio.effects?.play("grenade", tuning, x, y, { radius: 900, pan: clamp((x - player.x) / 420, -1, 1) }));
+      tactics?.tick(dt, state.enemies, hurt, emitSound, props?.ignite, explosionSound, bounceSound);
+      if (!state.gameOver) mission.charges?.tick(isDown("Digit6") && canInstall(),isDown("KeyG"));
       if (!state.gameOver) {
         const aiStart = measure ? performance.now() : 0;
+        allies?.tick(dt, state.enemies, tuning, e => sight.inside(e, camX, camY));
         updateEnemies(dt, camX, camY);
         if (measure) profile.ai += performance.now() - aiStart;
-        updateBullets(dt);
+        if (vipTeam?.phase !== "escaped") updateBullets(dt);
+        if (villaMode) resolveVillaTarget(dt, camX, camY);
       }
-      loadout?.update(dt, player, PLAYER_MAX_HP, (x, y) => hasLineOfSight(player.x, player.y, x, y, covers));
+      loadout?.update(dt, player, PLAYER_MAX_HP, lootPath);
+      loot?.tick(ts);
       updateSounds(dt);
       updateVfx(dt);
       const visionStart = measure ? performance.now() : 0;
-      updateExplored();
-      scene?.recordExploration(player, tactics);
+      recordExploration();
       if (measure) profile.vision += performance.now() - visionStart;
 
-      if (!state.gameOver && mission.extract && mission.extract.active) {
+      if (!state.gameOver && mission.extract?.active && !mission.extract.sled) {
         mission.extract.tLeft = Math.max(0, mission.extract.tLeft - dt);
         const dx = mission.extract.x - player.x;
         const dy = mission.extract.y - player.y;
         const range = Math.hypot(dx, dy);
         const ex = mission.extract;
-        siege?.advance(ex, dt);
+        if (villaMode) {
+          if (ex.phase==="return") {
+            for (const p of mission.pickups) if (p!==ex) window.villaAirfield.check(p,state.enemies,tuning);
+          }
+          window.villaAirfield.advance(ex, state.enemies, tuning, dt);
+          // The private helicopter remains vulnerable until final approach.
+          if (!ex.road && ex.approach > 0 && !world.helicopter.cleared) {
+            tactics.clearCover(world.helicopter);
+            ex.radius = tuning.pickupRadius;
+          }
+        } else siege?.advance(ex, dt);
         if (!audio.ambience && siege && (ex.phase === "approach" || ex.phase === "landed") &&
             state.time >= (ex.nextBeat ?? 0) && range < 500) {
           audio.extractionCue?.(false, (0.15 + 0.85 * (ex.approach ?? 1)) * (1 - range / 500));
           ex.nextBeat = state.time + 0.095;
         }
-        if ((!siege || ex.phase === "landed") && range <= EXTRACTION_RADIUS && ex.tLeft > 0) {
+        if (!player.down && ((!siege && !villaMode) || ex.phase === "landed") && range <= (ex.radius ?? EXTRACTION_RADIUS) && ex.tLeft > 0) {
           mission.extract.active = false;
           state.gameOver = true;
           state.win = true;
         } else if (mission.extract.tLeft <= 0) {
           state.gameOver = true;
           state.win = false;
-        } else if (siege && (ex.phase === "approach" || ex.phase === "landed")) {
+        } else if (!ex.road && (siege || villaMode) && (ex.phase === "approach" || ex.phase === "landed")) {
           coverBoarding(ex, camX, camY);
         }
       }
     }
 
     if (playing && state.gameOver) audio.stopReload?.();
-    extractionView?.tick(dt, state, mission, player);
+    if (tactics) audio.syncRing?.(playing && !state.gameOver ? tactics.flashLevel * tuning.flashRingVolume / 100 : 0);
+    audio.effects?.sync?.(playing && !state.gameOver, tactics, player, allies?.members ?? [], tuning);
+    const flight = extractionView?.insertionFlight;
+    const introAge = extractionView?.introAge;
+    extractionView?.tick(dt, state, mission, player, vipTeam);
+    if (resultActions && !wasSettled && extractionView.settled) {
+      if (document.pointerLockElement === canvas) document.exitPointerLock();
+      canvas.classList.remove("cursor-hidden");
+      // Align the controls with the footer of the canvas report in scene units.
+      resultActions.style.top = (50 + 5500 / BASE_H) + "%";
+      resultActions.style.width = Math.min(97, 23800 / BASE_W) + "%";
+      resultActions.hidden = false;
+    }
+    if (flight) playLandings(flight, introAge, extractionView.introAge);
+    // Seed both fog masks before the landing light fades, while gameplay is still paused.
+    if (villaMode && wasIntro && !sight.boundary && extractionView.jumpLight < 1) recordExploration();
     audio.voices?.sync(state, extractionView, mission.extract, player, radio, villaMode);
     if (playerFall && playerFall.age < soldier.fallTime) {
       playerFall.age = Math.min(soldier.fallTime, extractionView.elapsed);
@@ -4562,15 +5922,29 @@
         updateVfx(dt);
       }
     }
-    if (extractionView?.follow) {
+    const roadPan = extractionView?.roadPan;
+    if (roadPan) {
+      camX += (world.pass.x-BASE_W/2-camX)*roadPan;
+      camY += (Math.min(MAP_H-BASE_H,world.pass.y-BASE_H*.22)-camY)*roadPan;
+    } else if (extractionView?.follow) {
       const follow = extractionView.follow;
       camX = clamp(camX + BASE_W * 0.34 * follow, 0, MAP_W - BASE_W);
       camY = clamp(camY - BASE_H * 0.28 * follow, 0, MAP_H - BASE_H);
     }
     // Keep simulation, radio transitions and input on the original clock.
     radio?.update(extractionView.introducing, alertness.level);
+    if (playing || state.gameOver) dialogue?.update(alertness.level, allies.reports.size > 0);
+    hud?.tickSubtitles();
     const animated = state.gameOver ? extractionView && !extractionView.settled : state.focused;
-    const preview = ts < previewUntil;
+    if (flyover) {
+      const age = Math.max(0, (ts - flyover.start) / 1000);
+      if (flyover.touchdowns && age < flyover.duration) playLandings(flyover, flyover.age, age);
+      flyover.supply?.advance(age - flyover.age);
+      flyover.age = age;
+      if (flyover.age >= flyover.duration) replayTransport(false);
+      else audio.ambience?.previewPass(flyover.pass(flyover.age), tuning);
+    }
+    const preview = !!flyover || ts < previewUntil;
     if (previewUntil && !preview) { previewUntil = 0; dirty = true; }
     const force = dirty || wasOver !== state.gameOver || wasIntro !== extractionView?.introducing ||
       wasSettled !== extractionView?.settled;
@@ -4594,7 +5968,7 @@
       }
     }
     audio.ambience?.sync(state.focused && (!state.gameOver || extractionView.flying),
-      extractionView, mission.extract, player, props?.flight, scene?.weather, tuning, world.buildings);
+      extractionView, mission.extract, player, extractionView.insertionFlight ? extractionView : props?.flight, scene?.weather, tuning, world.buildings, vipTeam);
     if (HUD?.textContent) HUD.textContent = "";
     if (animated || preview || (state.focused && audio.voices?.pendingRadio)) scheduleFrame();
   }
@@ -4635,6 +6009,11 @@
   });
 
   document.addEventListener("pointerlockchange", () => {
+    if (orders?.active || hud?.paused) {
+      if (document.pointerLockElement === canvas) document.exitPointerLock();
+      canvas.classList.remove("cursor-hidden");
+      return;
+    }
     const locked = document.pointerLockElement === canvas;
     if (locked) {
       canvas.classList.add("cursor-hidden");
@@ -4647,23 +6026,25 @@
   });
 
   canvas.addEventListener("mousedown", (ev) => {
+    if (orders?.active || hud?.paused) return;
     if (!state.focused) redraw();
     state.focused = true;
     canvas.focus?.();
     const wasPointerLocked = document.pointerLockElement === canvas;
     if (!state.gameOver && typeof canvas.requestPointerLock === "function") {
-      if (!wasPointerLocked) canvas.requestPointerLock();
+      if (!wasPointerLocked) lockForCombat();
     } else {
       canvas.classList.add("cursor-hidden");
     }
     if (state.gameOver) return;
     audio.ensure();
     if (!wasPointerLocked) updateMousePos(ev);
-    if (debug?.consumeResume() || extractionView?.introducing) {
+    if (debug?.consumeResume() || extractionView?.introducing || player.down || player.aid) {
       ev.stopPropagation();
       ev.preventDefault();
       return;
     }
+    if (grenadePress(ev)) return;
     if (ev.button === 0) {
       input.lmb = true;
       input.lmbPressed = true;
@@ -4673,14 +6054,20 @@
   });
 
   canvas.addEventListener("mouseup", (ev) => {
+    if (orders?.active || hud?.paused) return;
     if (ev.button === 0) input.lmb = false;
     if (ev.button === 2 && tuning.aimMode !== "单击切换") cancelAim();
     ev.preventDefault();
   });
 
+  canvas.addEventListener("wheel", ev => {
+    if (ev.deltaY && loot?.cycle(Math.sign(ev.deltaY))) ev.preventDefault();
+  }, { passive: false });
+
   canvas.addEventListener("contextmenu", (ev) => ev.preventDefault());
 
   window.addEventListener("blur", () => {
+    if (orders?.active || hud?.paused) return;
     clearInput();
     state.focused = false;
     redraw();
@@ -4690,6 +6077,42 @@
 
   window.addEventListener("keydown", (ev) => {
     if (debug?.opened) return;
+    if (orders?.active) {
+      ev.preventDefault();
+      ev.stopImmediatePropagation?.();
+      if (!ev.repeat || ["KeyW","KeyA","KeyS","KeyD"].includes(ev.code)) orders.key(ev.code);
+      return;
+    }
+    if (hud?.logOpen) {
+      ev.stopImmediatePropagation?.();
+      if (ev.code === "Escape" || ev.code === "KeyL") {
+        ev.preventDefault();
+        if (!ev.repeat) toggleLog();
+      }
+      return;
+    }
+    if (hud?.marking) {
+      ev.preventDefault();
+      ev.stopImmediatePropagation?.();
+      if (!ev.repeat && (ev.code === "Escape" || ev.code === "KeyM")) toggleMark();
+      return;
+    }
+    if (hud && ["KeyJ","KeyM","KeyL"].includes(ev.code)) {
+      ev.preventDefault();
+      if (!ev.repeat) {
+        if (ev.code === "KeyJ") {
+          hud.toggleTasks();
+          redraw();
+        } else if (ev.code === "KeyL") toggleLog();
+        else toggleMark();
+      }
+      return;
+    }
+    if (orders && ev.code === "Tab" && !state.gameOver && !extractionView.introducing) {
+      ev.preventDefault();
+      if (!ev.repeat) toggleOrders(true);
+      return;
+    }
     if (!state.gameOver && extractionView?.introducing && ev.code !== "Escape") {
       if (ev.code === "Space") {
         if (!ev.repeat) extractionView.skipIntro();
@@ -4698,7 +6121,8 @@
       return;
     }
     if (state.gameOver && ev.code === "Enter" && !ev.repeat && !extractionView?.falling) {
-      restart();
+      if (resultActions?.contains(ev.target)) return;
+      retryMission();
       ev.preventDefault();
       return;
     }
@@ -4720,9 +6144,27 @@
       return;
     }
 
-    if (player.melee) return;
+    if (player.down || player.aid || player.melee) return;
+    if (["Space", "KeyF", "KeyR", "Digit1", "Digit2", "Digit3", "Digit4", "Digit5", "Digit6"].includes(ev.code)) loot?.cancel();
+    if (mission.charges && ev.code === "KeyG") {
+      ev.preventDefault();
+      if (!ev.repeat) mission.charges.remote();
+      return;
+    }
+    if (mission.charges && ev.code === "Digit6") {
+      ev.preventDefault();
+      if (!ev.repeat && canInstall() && mission.charges.begin()) cancelAim();
+      return;
+    }
+    if (mission.charges?.installing && !ev.repeat &&
+        ["KeyW","KeyA","KeyS","KeyD","KeyF","KeyE","KeyR","Space","Digit1","Digit2","Digit3","Digit4","Digit5"].includes(ev.code)) {
+      mission.charges.interrupt();
+    }
     if (ev.code === "KeyC") {
-      if (!ev.repeat && player.rollT <= 0) player.sneaking = !player.sneaking;
+      if (!ev.repeat && player.rollT <= 0) {
+        player.sneaking = !player.sneaking;
+        loot?.resetSelection();
+      }
       ev.preventDefault();
       return;
     }
@@ -4730,40 +6172,71 @@
       ev.preventDefault();
       if (!ev.repeat && !loadout.switching && player.rollT <= 0 && player.actionLockT <= 0 &&
           player.reloadT <= 0 && player.interactIdx < 0) {
-        if (tactics.begin(ev.code) === "frag") audio.effects?.play("pin", tuning);
+        const held = tactics.begin(ev.code);
+        if (held === "frag" || held === "flash") {
+          input.lmb = input.lmbPressed = false;
+          cancelAim();
+          audio.effects?.play("pin", tuning);
+        }
       }
       return;
     }
     if (tactics?.busy) return;
     if (loadout && (ev.code === "Digit1" || ev.code === "Digit2")) {
-      if (!ev.repeat) loadout.select(ev.code === "Digit1" ? 0 : 1, player, input);
+      if (!ev.repeat && !player.dodge) loadout.select(ev.code === "Digit1" ? 0 : 1, player, input);
       if (loadout.switching) audio.stopReload?.();
       ev.preventDefault();
     } else if (ev.code === "KeyR") {
       playerReload();
       ev.preventDefault();
-    } else if (ev.code === "KeyV" || ev.code === "KeyQ") {
-      if (!ev.repeat) startMelee(ev.code, aim);
+    } else if (ev.code === "Key" + MELEE_KEY || (!portRound && ev.code === "KeyQ")) {
+      if (!ev.repeat) startMelee(aim, ev.code === "KeyQ");
       ev.preventDefault();
     } else if (ev.code === "Space") {
       const dx = (isDown("KeyD") ? 1 : 0) - (isDown("KeyA") ? 1 : 0);
       const dy = (isDown("KeyS") ? 1 : 0) - (isDown("KeyW") ? 1 : 0);
-      playerRoll(dx, dy);
+      if (!portRound || !ev.repeat) playerRoll(dx, dy);
       ev.preventDefault();
     } else if (ev.code === "KeyE") {
       ev.preventDefault();
-      if (ev.repeat || player.interactIdx >= 0) return;
-      const ex = mission.extract;
-      if (siege && ex.active && Math.hypot(player.x - ex.x, player.y - ex.y) <= EXTRACTION_RADIUS) {
+      if (player.dodge || ev.repeat || player.interactIdx >= 0) return;
+      const { patient, ex, idx, prop, fallback } = interactionTarget();
+      if (fallback && loot?.begin(ev.timeStamp)) return;
+      if (patient && (player.reloadT || loadout?.switching)) return;
+      if (patient && rescue.begin()) {
+        cancelAim();
+        input.lmb = input.lmbPressed = false;
+        return;
+      }
+      if (ex) {
+        if (ex.sled) {
+          if (player.hp<=0 || player.rising || player.rollT>0 || player.actionLockT>0 || tactics.busy) return;
+          ex.active=false;
+          state.win=true;
+          state.gameOver=true;
+          audio.stopReload?.();
+          redraw();
+          return;
+        }
         if (ex.phase === "return" && player.rollT <= 0 && player.actionLockT <= 0) {
-          squads.reset(state.enemies);
-          siege.call(ex, state.enemies);
-          audio.voices?.send("V03");
-          state.spawnT = Math.min(state.spawnT, siege.interval);
+          if (villaMode) {
+            if (!window.villaAirfield.check(ex, state.enemies, tuning)) {
+              radio.send("urgent", ex.guards ? "机场守军尚未清除，剩余 " + ex.guards + " 人。" : "接应区内仍有敌人，暂时无法接应。");
+              return;
+            }
+            mission.extract = ex;
+            ex.phase = "hold";
+            ex.holdSeconds = tuning.pickupWait;
+            ex.landingSeconds = tuning.pickupLanding;
+          } else {
+            squads.reset(state.enemies);
+            siege.call(ex, state.enemies);
+            state.spawnT = Math.min(state.spawnT, siege.interval);
+          }
+          if (!ex.road) audio.voices?.send("V03");
         }
         return;
       }
-      const idx = nearestSafe(SAFE_RANGE);
       if (idx >= 0) {
         if (player.rollT > 0 || player.actionLockT > 0) return;
         const file = mission.safes[idx];
@@ -4774,7 +6247,9 @@
         }
         player.interactIdx = idx;
         player.interactT = 0;
-      } else if (!props?.use()) {
+      } else if (prop) {
+        props.use(prop);
+      } else {
         const wx = camX + input.mouseBX;
         const wy = camY + input.mouseBY;
         toss(wx, wy);
@@ -4783,18 +6258,32 @@
   });
 
   window.addEventListener("keyup", (ev) => {
+    if (ev.code === "KeyG") mission.charges?.cancelRemote();
+    if (ev.code === "Digit6" && mission.charges?.installing) mission.charges.interrupt();
+    if (orders?.active || hud?.paused) {
+      if (ev.code === "KeyE") setDown("KeyE", false);
+      if (ev.code === tactics?.heldCode) releasedThrow = true;
+      return;
+    }
     setDown(ev.code, false);
+    if (ev.code === "KeyE") loot?.tick(ev.timeStamp, true);
+    if (ev.code === "KeyE" && player.aid) rescue.interrupt(player);
     if (tasks && ev.code === "KeyE") {
       player.interactIdx = -1;
       player.interactT = 0;
     }
-    if (tactics?.held && state.focused && !state.gameOver && tactics.release(ev.code, throwAim())) {
-      combat.act("toss", player.angle, 0.42);
+    if (tactics?.held && !state.gameOver) {
+      if (state.focused) releaseThrow(ev.code);
+      else if (tactics.armed && ev.code === tactics.heldCode) releasedThrow = true;
     }
   });
 
   window.addEventListener("mousedown", (ev) => {
-    if (!state.focused || state.gameOver || extractionView?.introducing) return;
+    if (orders?.active || hud?.paused || ev.target?.id === "orders-toggle" || (hud && ev.target?.closest?.(".panel"))) return;
+    if (!state.focused || state.gameOver || extractionView?.introducing || player.down || player.aid) return;
+    if (grenadePress(ev)) return;
+    if (ev.button === 0) loot?.cancel();
+    if (ev.button === 0 || ev.button === 2) mission.charges?.interrupt();
     if (ev.button === 0) {
       input.lmb = true;
       input.lmbPressed = true;
@@ -4804,6 +6293,7 @@
   });
 
   window.addEventListener("mouseup", (ev) => {
+    if (orders?.active || hud?.paused) return;
     if (ev.button === 0) input.lmb = false;
     if (ev.button === 2 && tuning.aimMode !== "单击切换") cancelAim();
   });
@@ -4820,6 +6310,9 @@
     redraw();
     if (next.aimMode !== previous.aimMode) cancelAim();
     tuning = next;
+    if (next.allyKits !== previous.allyKits) allies?.setKits(next.allyKits);
+    combatTuning = debug.combatSettings();
+    if (villaMode) for (const p of mission.pickups) p.radius = pickupRadius(p);
     extractionView?.configure(next);
     tactics?.configure(next);
     props?.configure(next);
@@ -4850,6 +6343,7 @@
       if (e.profile) {
         const ratio = e.hp / e.profile.hp;
         roles.configure(e, next);
+        armory?.configure(e, next);
         if (e.party) {
           e.profile.hp = e === vipTeam.vip ? next.vipHp : next.escortHp;
           e.hp = ratio * e.profile.hp;
@@ -4867,21 +6361,46 @@
     }
     sight.configure(w, h, next);
     scene?.configure(w, h, next);
+    if (villaWeather) {
+      const snow = world.snow;
+      villaWeather.configure(w, h, next);
+      if (world.snow !== snow) window.villaArt.ground(villaFloor.getContext("2d"), world);
+    }
+  }
+
+  function retryMission() {
+    restart();
+    if (resultActions) {
+      state.focused = true;
+      canvas.focus();
+      audio.ensure();
+      lockForCombat();
+    }
+  }
+
+  if (resultActions) {
+    document.getElementById("retry").onclick = retryMission;
+    document.getElementById("adjust-kit").onclick = () =>
+      window.portDeployment.navigate(window.operationMap, deployment ?? tuning, false);
   }
 
   restart();
   if (debug && document.body) debug.mount(pauseForDebug, applyDebug, audio.latency, (section, surface) =>
-    window.createPortPortrait(section, surface, soldier, drawPlayerSprite, drawWeapon, RELOAD_TIME, () => BASE_W, makeOperator),
-    { redraw, voices: audio.voices, listenEffect: audio.effects?.listen, listenStep: audio.steps?.listen, listen: audio.ambience?.listen, weather: scene?.weather, current: () => world, enemies: () => state.enemies, team: () => vipTeam, resetVip: () => deployVip(true), redeploy, generate: generatePortMap, start: restart });
+    window.createPortPortrait(section, surface, soldier, drawPlayerSprite, drawWeapon, () => BASE_W, makeOperator, () => tuning),
+    { deployed: !!deployment, redraw, replay: replayTransport, voices: audio.voices, listenEffect: audio.effects?.listen, stopEffectPreview: audio.effects?.stopPreview,
+      listenStep: audio.steps?.listen, listen: audio.ambience?.listen, weather: scene?.weather, current: () => world, enemies: () => state.enemies, team: () => vipTeam, airfield: () => mission.airfield, pickup: () => mission.extract, position: () => player, finished: () => state.gameOver, resetVip: () => deployVip(true), redeploy, generate: generatePortMap, start: restart });
   window.addEventListener("operatorready", () => redraw());
   document.addEventListener("visibilitychange", () => {
+    if (orders?.active || hud?.paused) return;
     if (document.hidden) {
       previewUntil = 0;
+      replayTransport(false);
       clearInput();
       state.focused = false;
       redraw();
       audio.voices?.sync(state, extractionView, mission.extract, player, radio, villaMode);
       audio.ambience?.sync(false, extractionView);
+      audio.effects?.stop?.();
     } else redraw();
   });
 })();

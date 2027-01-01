@@ -1,28 +1,21 @@
 "use strict";
 
-window.createPortRadio = function createPortRadio(state, mission, player) {
-  const log = document.getElementById("objective-lines");
+window.createPortRadio = function createPortRadio(state, mission, player, subtitle) {
   const location = document.getElementById("port-coordinates");
   const channels = {
-    raven: ["渡鸦一号", "#8ee9da"], command: ["指挥部", "#eaf2ff"], intel: ["情报中心", "#66dafa"], supply: ["后勤支援", "#78ecc1"],
-    alert: ["警戒通报", "#ffbc67"], urgent: ["紧急通讯", "#ff807b"], flight: ["直升机", "#96baff"],
+    "02": ["02 · Stack", "#63f3ce"], "03": ["03 · Heap", "#81baff"],
+    raven: ["01 · Pointer", "#8ee9da"], command: ["OOM 指挥部", "#eaf2ff"], intel: ["情报中心", "#66dafa"], supply: ["后勤支援", "#78ecc1"],
+    alert: ["警戒通报", "#ffbc67"], urgent: ["紧急通讯", "#ff807b"], flight: ["直升机", "#96baff"], road: ["接应车组", "#72dbff"],
   };
-  let count = 0, level = 0, phase, warning, ended = false, started = false, lastPosition;
+  let count = 0, level = 0, phase, warning, ended = false, started = false, lastPosition, options;
   const entries = [];
-  log.textContent = "";
   const digits = n => String(Math.floor(n)).padStart(2, "0");
   const coords = p => "X " + String(Math.round(p.x)).padStart(4, "0") + "   Y " + String(Math.round(p.y)).padStart(4, "0");
-  function send(channel, message) {
+  function send(channel, message, speaker) {
     const time = digits(state.time / 60) + ":" + digits(state.time % 60);
-    entries.push({ time, channel, message });
-    const [name, color] = channels[channel];
-    const row = document.createElement("div");
-    const heading = document.createElement("strong");
-    heading.textContent = time + "   " + name;
-    if (heading.style) heading.style.color = color;
-    row.append?.(heading, message);
-    log.append?.(row);
-    log.scrollTop = log.scrollHeight;
+    const entry = {time, channel, message};
+    entries.push(entry);
+    subtitle?.(entry, channels[channel], speaker);
   }
   function update(introducing, alert) {
     const text = coords(player);
@@ -30,7 +23,7 @@ window.createPortRadio = function createPortRadio(state, mission, player) {
     if (introducing) return;
     if (!started) {
       started = true;
-      send("command", mission.villa ? "已抵达山区别墅。注意巡逻守卫，F2 查看全地图。" : "已抵达目标区域。回收 " + mission.safes.length + " 份文件后返回停机坪。");
+      send("command", mission.vipActive ? "伞降完成，小队集结。击毙 VIP 后可从机场或公路桥撤离。两处均被毁时改用雪橇。" : mission.villa ? "已抵达山区别墅。注意巡逻守卫，F2 查看全地图。" : "已抵达目标区域。回收 " + mission.safes.length + " 份文件后返回停机坪。");
     }
     if (count !== mission.collected) {
       count = mission.collected;
@@ -41,12 +34,19 @@ window.createPortRadio = function createPortRadio(state, mission, player) {
       if (mission.villa || level < 4) send("alert", "区域警戒等级调整为 Lv." + level);
     }
     const ex = mission.extract;
-    if (ex && ex.phase !== phase) {
+    if (!ex && mission.villa) phase = undefined;
+    if (ex && (ex.phase !== phase || (ex.phase==="return" && options!==mission.pickups))) {
       phase = ex.phase;
-      if (phase === "return") send("urgent", "敌军全面围攻！返回绿色停机坪，按 E 呼叫直升机。");
-      if (phase === "hold") send("flight", "收到呼叫，预计 " + Math.ceil(ex.holdSeconds) + " 秒后抵达。可离圈机动。");
-      if (phase === "approach") send("flight", "已抵达，正在降落。准备登机。");
-      if (phase === "landed" && !state.win) send("flight", "已降落，立即进入绿圈登机！");
+      if (phase === "return" && mission.villa) {
+        const sites=mission.pickups.map(p=>(p.road?"公路桥北侧 ":"机场 ")+p.id+"（"+coords(p)+"）");
+        send("command", (options?"接应点更新。":"确认 VIP 已击毙。")+sites.join(" 或 ")+"，清场后进圈按 E 呼叫。");
+        options=mission.pickups;
+      }
+      else if (phase === "return") send("urgent", "敌军全面围攻！返回绿色停机坪，按 E 呼叫直升机。");
+      if (phase === "hold") send(ex.road?"road":"flight", "收到呼叫，预计 " + Math.ceil(ex.holdSeconds) + " 秒后抵达。可离圈机动。");
+      if (phase === "orbit") send("urgent", ex.road?"接应车暂停进场，清除公路附近的敌人！":"降落区出现敌人，直升机在外围等待。清场后继续降落。");
+      if (phase === "approach") send(ex.road?"road":"flight", ex.road?"接应车正在驶入，准备上车。":"已抵达，正在降落。准备登机。");
+      if (phase === "landed" && !state.win) send(ex.road?"road":"flight", ex.road?"车辆就位，进入蓝圈上车！":"已降落，立即进入绿圈登机！");
     }
     if (ex?.active && !state.gameOver && ex.tLeft <= 30) {
       const seconds = Math.ceil(ex.tLeft);
@@ -57,10 +57,10 @@ window.createPortRadio = function createPortRadio(state, mission, player) {
     }
     if (state.gameOver && !ended) {
       ended = true;
-      send(state.win ? "flight" : "urgent", (state.win ? "撤离成功。" : "行动失败。") + "按 Enter 重新开始。");
+      send(state.win ? (ex?.sled?"raven":ex?.road?"road":"flight") : "urgent", (state.win ? "撤离成功。" : "行动失败。") + "按 Enter 重新开始。");
     }
   }
-  return { send, update, coords, entries };
+  return { send, update, coords, entries, channels };
 };
 
 // Independent seeded placement. Each new point has a swept connection to a reachable aisle.

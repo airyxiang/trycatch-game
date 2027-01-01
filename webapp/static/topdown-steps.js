@@ -4,6 +4,7 @@
 window.createPortSteps = function createPortSteps(load, playAt, resume) {
   const ready = Promise.allSettled([
     load("concreteStep", "/resources/sound/concret_step.mp3"),
+    load("snowStep", "/resources/sound/snow_step.mp3"),
     load("puddleStep", "/resources/sound/water_step_2.mp3"),
     load("waterStep", "/resources/sound/water_step.mp3"),
   ]);
@@ -11,10 +12,13 @@ window.createPortSteps = function createPortSteps(load, playAt, resume) {
   const clips = [[.288, 1], [1.63, 1.55], [3.18, .65], [4.126, 1.05], [6.082, 1.05]];
   const puddles = [[.09, .32, .45], [.665, .32, .62], [1.955, .36, .52], [2.64, .34, .58], [4.03, .31, .54]];
   let last = -1, lastWet = -1;
-  function play(x, y, gain, pan, wet, s) {
+  function play(x, y, gain, pan, wet, s, snow) {
     const rate = 1 + (Math.random() * 2 - 1) * s.stepPitch / 100;
     const base = gain * (.94 + Math.random() * .12);
     const opts = { pan, rate, radius: Infinity };
+    if (snow && base > 0) {
+      return playAt("snowStep", x, y, { ...opts, offset: .15, duration: .3, base });
+    }
     let source;
     if (wet < 1 && base > 0) {
       const index = Math.floor(Math.random() * (clips.length - (last >= 0 ? 1 : 0)));
@@ -36,7 +40,7 @@ window.createPortSteps = function createPortSteps(load, playAt, resume) {
     return source;
   }
 
-  function contact(actor, player, buildings, rain, s, clear) {
+  function contact(actor, player, buildings, rain, s, clear, snow = false) {
     const { x, y } = actor;
     let gain, pan = 0;
     if (actor === player) {
@@ -52,7 +56,7 @@ window.createPortSteps = function createPortSteps(load, playAt, resume) {
     const indoors = rain > 0 && s.indoorSteps && buildings?.some(b =>
       x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h);
     const wet = indoors ? 0 : Math.min(1, rain);
-    play(x, y, gain, pan, wet, s);
+    play(x, y, gain, pan, wet, s, snow);
   }
 
   async function listen(name, s) {

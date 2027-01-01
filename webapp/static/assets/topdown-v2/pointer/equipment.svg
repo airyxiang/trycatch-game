@@ -1,0 +1,162 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="2240" viewBox="0 0 600 1120">
+  <defs>
+    <linearGradient id="steel" x2="0" y2="1">
+      <stop stop-color="#a7b3bf"/><stop offset=".12" stop-color="#505363"/><stop offset=".26" stop-color="#38383e"/><stop offset=".52" stop-color="#29282d"/><stop offset=".65" stop-color="#1b1b21"/><stop offset=".91" stop-color="#13141a"/><stop offset="1" stop-color="#353542"/>
+    </linearGradient>
+    <linearGradient id="wood" x2=".15" y2="1">
+      <stop stop-color="#ffc385"/><stop offset=".14" stop-color="#b2653f"/><stop offset=".38" stop-color="#90462d"/><stop offset=".74" stop-color="#622c22"/><stop offset="1" stop-color="#391f1d"/>
+    </linearGradient>
+    <linearGradient id="clip">
+      <stop stop-color="#12121a"/><stop offset=".17" stop-color="#605b5b"/><stop offset=".27" stop-color="#3e3939"/><stop offset=".7" stop-color="#202127"/><stop offset=".92" stop-color="#48505f"/><stop offset="1" stop-color="#13141b"/>
+    </linearGradient>
+    <linearGradient id="olive">
+      <stop stop-color="#332e24"/><stop offset=".21" stop-color="#a99e67"/><stop offset=".4" stop-color="#7c7446"/><stop offset=".85" stop-color="#484732"/><stop offset="1" stop-color="#212328"/>
+    </linearGradient>
+    <linearGradient id="alloy">
+      <stop stop-color="#4b4950"/><stop offset=".24" stop-color="#f2ece0"/><stop offset=".54" stop-color="#a19c8c"/><stop offset=".82" stop-color="#73737a"/><stop offset="1" stop-color="#36343f"/>
+    </linearGradient>
+    <linearGradient id="glass" x2=".6" y2="1">
+      <stop stop-color="#ffedd1"/><stop offset=".35" stop-color="#ff7942"/><stop offset=".5" stop-color="#ea351f"/><stop offset="1" stop-color="#4c1117"/>
+    </linearGradient>
+    <pattern id="rib" width="6" height="6" patternUnits="userSpaceOnUse">
+      <rect width="3" height="6" fill="#14141a"/><rect width="1" height="6" fill="#626470"/>
+    </pattern>
+    <g id="cap">
+      <path d="M-12 0V-12L-8-15H11L16-10V1Z" fill="url(#alloy)"/>
+      <path d="M-11-13H19L26-6V32H21V-3L15-8H-11Z" fill="url(#steel)"/>
+      <circle cx="17" cy="-10" r="8" fill="none" stroke="#181820" stroke-width="5"/>
+      <circle cx="17" cy="-10" r="8" fill="none" stroke="#bab29e" stroke-width="2"/>
+    </g>
+    <g id="pin">
+      <circle r="4.5" fill="#56545b" stroke="#121319" stroke-width="2"/>
+      <path d="M-2-1H2" stroke="#d9cec1" stroke-width="1.6"/>
+    </g>
+  </defs>
+  <g stroke="#0b0c12" stroke-width="4" stroke-linejoin="round" fill="url(#steel)">
+    <!-- The shoulder stocks share their origin and receiver angle with both costumes. -->
+    <g transform="translate(36 68)">
+      <path d="M-12-23H127L151-34H190V-26H296L306-33H411V-26H430V-16H475V3H430V13H299L291 30L251 42H180L168 30H113V5H69L16 65H-10Z"/>
+      <path d="M12-3H56L13 40Z" fill="#101016"/>
+      <path d="M-8-20H5V63H-8ZM119-29H143V12H119Z" fill="url(#clip)"/>
+      <path d="M173 18L153 101L166 111H202L212 39H245V59L237 69H202" fill="#25242b"/>
+      <path d="M251 29L290 21Q319 94 367 138L332 169Q279 114 251 29Z" fill="url(#clip)"/>
+      <path d="M262 41Q286 110 335 156M278 35Q305 104 349 144" fill="none" stroke="#797675" stroke-width="3"/>
+      <path d="M147-27H307V-4H147ZM305-32H413V12H305ZM414-37H429V9H414Z"/>
+      <path d="M159-30V-46H188V-31M399-34L406-60H419V-34M440-16V3M466-16V3"/>
+      <path d="M155-20H287M313-25H402M9-17H103" stroke="#aaa9b0" stroke-width="3"/>
+      <path d="M169 11H181M186 11H190" stroke="#ff7942"/>
+      <use href="#pin" x="221" y="13"/><use href="#pin" x="292" y="8"/>
+    </g>
+    <g transform="translate(36 320)">
+      <path d="M-20-25H4L57-16L122-23L140-14V27L74 29L4 66H-20Z" fill="url(#wood)"/>
+      <path d="M-11-17H4L82-6L107-14M-12 20L67 5L105 4M-5 37L57 13M29 1L10 6" fill="none" stroke="#5e2c20" stroke-width="3"/>
+      <path d="M-20-25H-10V65H-20ZM113-26H133V28H113Z"/>
+      <path d="M159 28L145 92L154 105H194L207 40H257V29Z" fill="url(#wood)"/>
+      <path d="M198 25H249V56L237 66H201Z" fill="none" stroke-width="7"/>
+      <path d="M248 30L291 16Q312 88 384 132L354 178Q275 133 248 30Z" fill="url(#clip)"/>
+      <path d="M258 37Q286 122 355 165M270 32Q296 111 363 153M282 26Q305 102 371 142" stroke="#12141a" stroke-width="6" fill="none"/>
+      <path d="M261 38Q288 121 356 162M273 33Q299 110 364 150M285 27Q307 101 372 139" stroke="#63616a" stroke-width="2" fill="none"/>
+      <path d="M348 170L380 125L391 132L358 180Z"/>
+      <path d="M114-24L148-37H282L299-27H413V-18H537V2H413V15H300L287 32L256 41H116Z"/>
+      <path d="M145-39H280V-15H128ZM153-39V-51H171V-44H185V-39M291-34V-48H317V-30"/>
+      <path d="M313-33H409L424-18H405V-9H315ZM309-4H417L405 18H317L306 11Z" fill="url(#wood)"/>
+      <path d="M324-28H390M321 2H370" stroke="#df9154" stroke-width="3"/>
+      <path d="M414-33H436L452-16H412ZM469-16L483-54H497V4H470ZM514-20H540L551-11V4H514Z"/>
+      <path d="M430-12H472M500-12H512M519-14H542M141-26H233M123-17H275" stroke="#999ca7" stroke-width="3"/>
+      <path d="M187 15H245V9H262M123 19H162M312-7H418" fill="none" stroke-width="6"/>
+      <path d="M147-5H201L209 6H150Z" fill="#15151c"/>
+      <path d="M273-11H301V19H273Z" fill="url(#rib)"/>
+      <use href="#pin" x="136" y="2"/><use href="#pin" x="221" y="3"/><use href="#pin" x="248" y="23"/><use href="#pin" x="200" y="27"/>
+      <path d="M157 11H166" stroke="#ec7138"/>
+    </g>
+    <!-- Sidearm, medical pouch and replacement magazines. -->
+    <g transform="translate(15 559)">
+      <path d="M4-1V-12H21V-2H216V-10H227V-1H234V45H17L2 33Z"/>
+      <path d="M22 42H233V58H149L140 85L123 93H84L70 142H6L23 78L18 63H7V51Z" fill="#29292c"/>
+      <path d="M92 85L98 60H139L129 85Z" fill="#090d12"/>
+      <path d="M115 60L111 74L119 79" stroke="#70685c" fill="none"/>
+      <path d="M34 69H82L64 127H19Z" fill="url(#rib)"/>
+      <path d="M6 133H73V144H4ZM19 6H58V35H19Z" fill="url(#rib)"/>
+      <path d="M67 7H225M155 49H228" stroke="#858692" stroke-width="3"/>
+      <use href="#pin" x="74" y="51"/>
+    </g>
+    <g transform="translate(251 565)">
+      <rect x="45" y="0" width="50" height="16" rx="5" fill="#803d31"/>
+      <rect x="6" y="13" width="132" height="100" rx="14" fill="#7e342e"/>
+      <path d="M18 22H124L130 31V93L122 102H15L10 92V32Z" fill="#bf5243"/>
+      <path d="M22 16H121M39 28H105" stroke="#f0946c"/>
+      <path d="M20 15H34V108H20ZM106 15H120V108H106Z" fill="#3e2926"/>
+      <path d="M14 48H40V71H14ZM100 48H126V71H100Z" fill="url(#steel)"/>
+      <path d="M70 39V85M47 62H93" stroke="#fff1d6" stroke-width="15"/>
+    </g>
+    <g transform="translate(407 548)">
+      <path d="M6 5H52Q50 85 84 134L42 155Q6 99 6 5Z" fill="url(#clip)"/>
+      <path d="M18 18Q18 90 51 139M39 17Q36 81 69 131" stroke="#827f7d" fill="none"/>
+      <path d="M36 147L81 124L89 139L43 161Z"/>
+      <path d="M48 145L72 133" stroke="#f3b761"/>
+    </g>
+    <g transform="translate(503 554)">
+      <path d="M4 2H54L66 114L15 122Z" fill="url(#clip)"/>
+      <path d="M15 16L24 93M43 16L53 90" stroke="#75717a"/>
+      <path d="M11 87L67 81L72 116L14 124Z" fill="#769471"/>
+      <path d="M23 117L27 143L66 137L63 110" stroke="#35483d" stroke-width="10" fill="none"/>
+      <path d="M14 93L64 87" stroke="#b1c689"/>
+    </g>
+    <!-- Muzzle, sights and underbarrel. -->
+    <g transform="translate(10 807)">
+      <rect x="0" y="-15" width="157" height="30" rx="5"/>
+      <path d="M12-15V14M127-15V14M147-15V14M31-14V14"/>
+      <path d="M39 0H119" stroke="url(#rib)" stroke-width="23"/>
+      <path d="M37-9H122M13-9H28M132-9H144" stroke="#c2bdb4" stroke-width="2"/>
+      <ellipse cx="157" rx="6" ry="14" fill="#12141a" stroke="#707583" stroke-width="2"/>
+    </g>
+    <g transform="translate(191 807)">
+      <path d="M0-13H18V-19H87L94-13V14L87 19H18V13H0Z"/>
+      <path d="M28-15L33 6M48-15L53 6M68-15L73 6" stroke-width="10"/>
+      <path d="M37-15L42 6M57-15L62 6M77-15L82 6" stroke="#bcbbc2" stroke-width="3"/>
+    </g>
+    <g transform="translate(306 768)">
+      <path d="M17 55V17L30 5H77L88 16V54Z"/>
+      <path d="M58 51V18L64 10H82L89 19V51Z" fill="url(#glass)"/>
+      <path d="M65 30L80 17" stroke="#ffcf91" stroke-width="3"/>
+      <rect x="5" y="50" width="100" height="22" rx="3"/>
+      <rect x="13" y="71" width="87" height="6"/>
+      <use href="#pin" x="25" y="62"/><use href="#pin" x="85" y="62"/>
+      <circle cx="33" cy="36" r="11"/>
+      <path d="M35 16H49" stroke="#9d9999" stroke-width="2"/>
+    </g>
+    <g transform="translate(424 774)">
+      <path d="M2 16H14V7H60V15H83V50H70V60H12V49H2Z"/>
+      <rect x="80" y="20" width="14" height="23" rx="3" fill="url(#glass)"/>
+      <path d="M17 21H50M18 43H61" stroke="#898373" stroke-width="4"/>
+      <use href="#pin" x="66" y="30"/>
+    </g>
+    <g transform="translate(534 747)">
+      <path d="M7 6H56V28H7Z"/>
+      <path d="M14 26H49L44 102H53V117H8V102H17Z" fill="url(#clip)"/>
+      <path d="M16 45H48M17 56H47M17 67H47M18 78H46M18 89H46"/>
+      <use href="#pin" x="32" y="16"/>
+    </g>
+    <!-- Three silhouettes sized to the same two belt clips. -->
+    <g transform="translate(96 961) scale(1.55)">
+      <path d="M-17 2H17L27 19L30 47L23 66L12 75H-13L-24 65L-30 47L-27 19Z" fill="url(#olive)"/>
+      <path d="M-24 19H24M-28 39H29M-23 59H23M-9 5V71M10 5V72" stroke="#302e25" stroke-width="3"/>
+      <path d="M-21 23H-13M-24 43H-14M-19 63H-13" stroke="#cbbc7c" stroke-width="2"/>
+      <use href="#cap"/>
+    </g>
+    <g transform="translate(298 956) scale(1.55)">
+      <rect x="-23" y="0" width="46" height="85" rx="5" fill="url(#alloy)"/>
+      <use href="#cap"/>
+      <path d="M-23 9H23M-23 76H23M-22 13H21" stroke="#524e47" stroke-width="3"/>
+      <path d="M-12 25h1m10 12h1m10-12h1m-23 24h1m10 12h1m10-12h1m-23 18h1m20 0h1" stroke="#17171a" stroke-width="8" stroke-linecap="round"/>
+    </g>
+    <g transform="translate(495 957) scale(1.55)">
+      <rect x="-23" y="0" width="46" height="85" rx="4" fill="url(#olive)"/>
+      <use href="#cap"/>
+      <path d="M-23 7H23M-23 78H23" stroke="#3a382d"/>
+      <path d="M-22 41H22" stroke="#63d3c4" stroke-width="16"/>
+      <path d="M-14 41H-8" stroke="#b5fff2" stroke-width="16"/>
+      <path d="M-14 15V28M-14 57V72" stroke="#d5c486" stroke-width="2"/>
+    </g>
+  </g>
+</svg>

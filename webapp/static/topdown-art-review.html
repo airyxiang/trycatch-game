@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pointer · P4 美术预览</title>
+<style>
+  * { box-sizing:border-box }
+  :root { color-scheme:dark; --mint:#7ff4cf; --line:#31444a; --sub:#9aafb5 }
+  body { margin:0; background:#080f13; color:#eef4ef; font:14px system-ui,sans-serif }
+  main { max-width:1280px; margin:auto; display:grid; grid-template-columns:1.22fr 1fr; min-height:100vh }
+  figure { margin:0; position:sticky; top:0; height:100vh; display:grid; place-items:center; background:#050d10; overflow:hidden }
+  #portrait { display:block; height:min(100vh,74vw); transition:transform .2s; transform-origin:50% 24% }
+  figure.zoom #portrait { transform:scale(1.95) }
+  figure.clean { background:repeating-conic-gradient(#9aa4a8 0 25%,#bac3c6 0 50%) 0/32px 32px }
+  nav { position:absolute; right:16px; top:16px; display:flex; gap:5px }
+  aside { padding:clamp(18px,3vw,44px); border-left:1px solid var(--line); align-self:center }
+  small { font:600 11px monospace; color:var(--mint); letter-spacing:.16em }
+  h1 { margin:4px 0 20px; font:bold 35px monospace; letter-spacing:.05em }
+  h1 span { font:14px system-ui; color:var(--sub); letter-spacing:.1em }
+  h2 { margin:22px 0 10px; font:600 13px system-ui; color:var(--sub); display:flex; gap:14px; align-items:center }
+  h2::after { content:""; height:1px; flex:1; background:var(--line) }
+  section { display:flex; gap:8px }
+  button,select { border:1px solid var(--line); border-radius:3px; background:#0e1b21; color:inherit; padding:8px; font:inherit; cursor:pointer }
+  button:hover,select:hover { border-color:#75a59e }
+  button[aria-pressed=true] { color:var(--mint); border-color:var(--mint); background:#123029 }
+  button:focus-visible, select:focus-visible { outline:2px solid white }
+  nav button { background:#08171be0; font-size:12px }
+  section button { flex:1; padding:10px 4px }
+  section canvas { display:block; margin:auto; width:100%; height:62px; object-fit:contain; padding:4px }
+  .row { display:grid; grid-template-columns:56px 1fr 1.45fr; align-items:center; gap:12px; padding:4px 0 }
+  .row canvas { height:38px; width:100%; object-fit:contain }
+  .row label { color:#c6d3d3 }
+  .row select { min-width:0; width:100%; font-size:13px }
+  footer { display:flex; gap:14px; border-top:1px solid var(--line); margin-top:16px; padding:16px 0 0; align-items:center; color:var(--sub); font:12px monospace }
+  footer canvas { height:32px; width:60px; object-fit:contain }
+  output { position:absolute; bottom:15px; color:#ffe2b2 }
+  @media(max-width:760px) { main {display:block} figure {height:57vh; z-index:1} #portrait {height:57vh} aside {padding:24px} }
+  @media(prefers-reduced-motion:reduce) { #portrait {transition:none} }
+</style>
+<main>
+  <figure>
+    <canvas id="portrait" width="1200" height="1600" aria-label="Pointer 全身立绘"></canvas>
+    <nav><button id="play">暂停</button><button id="zoom" aria-pressed="false">局部</button><button id="clean" aria-pressed="false">透明底</button></nav>
+    <output>正在载入素材…</output>
+  </figure>
+  <aside>
+    <small>OOM &nbsp; / &nbsp; P4 &nbsp; · &nbsp; ART REVIEW</small>
+    <h1>POINTER <span>01 &nbsp; 立绘预览</span></h1>
+    <section id="outfits"><button data-map="port">常规作战服</button><button data-map="villa">雪地作战服</button></section>
+    <h2>主武器</h2>
+    <section id="models"><button data-model="MP5"><canvas></canvas>MP5</button><button data-model="AKM"><canvas></canvas>AKM</button></section>
+    <h2>挂载点</h2>
+    <div id="parts"></div>
+    <h2>腰带</h2>
+    <div id="belt"></div>
+    <footer><canvas id="pistol"></canvas>Glock 17<canvas id="med"></canvas>医疗包</footer>
+  </aside>
+</main>
+<script src="topdown-weapon-catalog.js"></script>
+<script src="topdown-tactics.js"></script>
+<script src="topdown-equipment-art.js"></script>
+<script src="topdown-pointer.js"></script>
+<script>
+"use strict";
+(async () => {
+  const $ = s => document.querySelector(s);
+  const art = await window.createPointerArt();
+  const c = $("#portrait").getContext("2d");
+  const gear = { map:"port", primaryWeapon:"MP5", primarySight:"OPTIC", primaryMuzzle:"SUPPRESSOR",
+    primaryMagazine:"QUICKMAG", primarySide:"LASER", primaryUnder:"无", throwA:"flash", throwB:"smoke" };
+  const rows = [];
+  let elapsed = 0, last = 0, playing = !matchMedia("(prefers-reduced-motion: reduce)").matches;
+  function paint() { art.draw(c, gear, elapsed, !$(".clean")); }
+  function icon(canvas, key) {
+    const sprite = art.icons[key];
+    canvas.width = sprite?.width || 1;
+    canvas.height = sprite?.height || 1;
+    if (sprite) canvas.getContext("2d").drawImage(sprite, 0, 0);
+  }
+  function refresh() {
+    for (const button of document.querySelectorAll("[data-map]")) button.setAttribute("aria-pressed",button.dataset.map === gear.map);
+    for (const button of document.querySelectorAll("[data-model]")) button.setAttribute("aria-pressed",button.dataset.model === gear.primaryWeapon);
+    for (const { key, select, canvas } of rows) {
+      select.value = gear[key];
+      icon(canvas, gear[key]);
+    }
+    paint();
+  }
+  function row(container, key, label, choices) {
+    const group = document.createElement("div");
+    group.className = "row";
+    const title = document.createElement("label"), select = document.createElement("select"), canvas = document.createElement("canvas");
+    title.htmlFor = select.id = key;
+    title.textContent = label;
+    for (const id of choices) select.add(new Option((window.portAttachments[id] || window.portThrowables[id])?.name || id, id));
+    select.onchange = () => {
+      const other = key === "throwA" ? "throwB" : key === "throwB" ? "throwA" : null;
+      if (other && select.value === gear[other]) gear[other] = gear[key];
+      gear[key] = select.value;
+      refresh();
+    };
+    group.append(title, canvas, select);
+    $(container).append(group);
+    rows.push({key, select, canvas});
+  }
+  for (const [mount, label] of Object.entries(window.portMountLabels)) {
+    const options = window.portWeaponCatalog.MP5.parts.filter(id => window.portAttachments[id].mount === mount);
+    row("#parts", "primary" + mount, label, ["无", ...options]);
+  }
+  for (const slot of ["A","B"]) row("#belt", "throw" + slot, "槽位 " + slot, Object.keys(window.portThrowables));
+  for (const b of document.querySelectorAll("[data-map]")) b.onclick = () => { gear.map = b.dataset.map; refresh(); };
+  for (const b of document.querySelectorAll("[data-model]")) {
+    icon(b.querySelector("canvas"), b.dataset.model);
+    b.onclick = () => { gear.primaryWeapon = b.dataset.model; refresh(); };
+  }
+  icon($("#pistol"), "GLOCK17");
+  icon($("#med"), "HP");
+  for (const id of ["zoom","clean"]) $("#" + id).onclick = e => {
+    e.target.setAttribute("aria-pressed",$("figure").classList.toggle(id));
+    paint();
+  };
+  function frame(now) {
+    if (!playing) return;
+    if (last) elapsed += Math.min(.1, (now-last)/1000);
+    last = now;
+    paint();
+    requestAnimationFrame(frame);
+  }
+  $("#play").onclick = () => {
+    playing = !playing;
+    $("#play").textContent = playing ? "暂停" : "播放";
+    last = 0;
+    if (playing) requestAnimationFrame(frame);
+  };
+  $("output").hidden = true;
+  $("#play").textContent = playing ? "暂停" : "播放";
+  refresh();
+  if (playing) requestAnimationFrame(frame);
+})().catch(error => {
+  document.querySelector("output").textContent = "素材载入失败";
+  console.error(error);
+});
+</script>
+</html>

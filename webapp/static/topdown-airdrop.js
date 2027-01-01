@@ -6,7 +6,8 @@ window.createPortAirdrop = function createPortAirdrop(site, player, s) {
   const dx = site.x - player.x, dy = site.y - height - player.y;
   const heading = Math.atan2(dy, dx);
   const ux = Math.cos(heading), uy = Math.sin(heading);
-  const speed = (Math.hypot(dx, dy) + 420) / s.airFlyTime;
+  const pass = window.portTransport?.create(s, heading);
+  const origin = { x: player.x, y: player.y };
   const release = s.airFlyTime, touchdown = release + s.airDescent;
   const end = touchdown + s.airSettle;
   const tau = 2 * Math.PI;
@@ -26,71 +27,14 @@ window.createPortAirdrop = function createPortAirdrop(site, player, s) {
     c.fill();
   }
 
-  function shape(c, color, ...points) {
-    c.fillStyle = color;
-    c.beginPath();
-    for (let i = 0; i < points.length; i += 2) c.lineTo(points[i], points[i + 1]);
-    c.closePath();
-    c.fill();
+  function fly(c, cx, cy, width, viewHeight) {
+    pass?.paint(c, width, viewHeight, time);
   }
 
-  function fly(c, cx, cy, width, viewHeight) {
-    const scale = s.airPlaneScale / 100;
-    const along = (time - release) * speed + 55 * scale;
-    const x = site.x + along * ux - cx, y = site.y - height + along * uy - cy;
-    const margin = scale * 100;
-    if (x < -margin || x > width + margin || y < -margin || y > viewHeight + margin) return;
+  function shadow(c, cx, cy, width, viewHeight) {
     c.save();
-    c.translate(x, y);
-    c.rotate(heading);
-    c.scale(scale, scale);
-    for (const side of [-1, 1]) {
-      c.save();
-      c.scale(1, side);
-      shape(c, "#243236", -12, 6, -17, 74, -6, 76, 18, 7);
-      shape(c, "#76837a", -10, 7, -16, 73, -7, 74, 17, 7);
-      shape(c, "#aab3a0", 15, 8, -8, 73, -6, 73, 18, 8);
-      shape(c, "#434f4d", -11, 12, -15, 67, -11, 67, -6, 12);
-      shape(c, "#737e70", -54, 2, -61, 29, -52, 29, -36, 3);
-      shape(c, "#b8bba4", -52, 29, -36, 3, -39, 3, -54, 29);
-      c.fillStyle = "#c3c5ad";
-      c.fillRect(-14, 61, 10, 2);
-      disc(c, -10, 74, 2.4, 1.3, side < 0 ? "#ff6459" : "#67ffb5");
-      for (const n of [22, 45]) {
-        const engine = 22 - n * .28;
-        disc(c, engine - 8, n, 15, 5, "#344444");
-        disc(c, engine - 7, n - 1, 13, 3.6, "#94a08c");
-        c.fillStyle = "#172831";
-        c.fillRect(engine - 1, n - 5, 4, 10);
-        disc(c, engine + 4, n, 2.3, 13, "#cfdfeb42");
-        disc(c, engine + 4, n, 1.2, 13 * Math.abs(Math.sin(time * 51 + n)) + .1, "#f5f3dd88");
-        disc(c, engine + 5, n, 3.1, 2, "#283236");
-      }
-      c.restore();
-    }
-    const hull = c.createLinearGradient(0, -12, 0, 12);
-    hull.addColorStop(0, "#374344");
-    hull.addColorStop(.3, "#b3bca6");
-    hull.addColorStop(.6, "#879480");
-    hull.addColorStop(1, "#293735");
-    c.fillStyle = hull;
-    c.beginPath();
-    c.moveTo(-57, -3);
-    c.lineTo(-17, -11);
-    c.bezierCurveTo(32, -14, 58, -10, 58, 0);
-    c.bezierCurveTo(58, 10, 32, 14, -17, 11);
-    c.lineTo(-57, 3);
-    c.fill();
-    shape(c, "#122931", 39, -9, 48, -6, 51, 0, 48, 6, 39, 9, 44, 0);
-    c.fillStyle = "#a9c0ae";
-    c.fillRect(43, -.65, 9, 1.3);
-    shape(c, "#354542", -61, -2, -32, 0, -61, 3);
-    c.fillStyle = "#d4a057";
-    c.fillRect(-55, -2, 4, 4);
-    for (let i = -13; i <= 27; i += 8) {
-      for (const side of [-1, 1]) disc(c, i, side * 9, 1.7, 1, "#24373c");
-    }
-    disc(c, -19, 0, 2, 2, time % .9 < .14 ? "#ff5940" : "#623f36");
+    c.translate(origin.x-cx-width/2, origin.y-cy-viewHeight/2);
+    pass?.paint(c, width, viewHeight, time, true);
     c.restore();
   }
 
@@ -168,9 +112,8 @@ window.createPortAirdrop = function createPortAirdrop(site, player, s) {
     }
     c.restore();
   }
-  return { advance, fly, descend, get pass() {
-    const along = (time - release) * speed + 55 * s.airPlaneScale / 100;
-    return { age: time, x: site.x + along * ux, y: site.y - height + along * uy };
+  return { advance, fly, shadow, descend, get pass() {
+    return pass?.pass(time);
   }, get phase() {
     return time < release ? "flight" : time < touchdown ? "descent" : time < end ? "landing" : "landed";
   } };

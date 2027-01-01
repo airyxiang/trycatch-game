@@ -4,6 +4,36 @@
 // and composite them with the actors before applying light, weather and fog.
 window.portGroves = function portGroves(world, random, surface, place) {
   if (!world.brush?.length) return null;
+  // A shallow well around the trunk, with a broken rim of caught snow.
+  // Use the crown variant for variation without advancing the placement RNG.
+  function snowWell(variant) {
+    const tile=document.createElement("canvas");
+    tile.width=tile.height=64;
+    const c=tile.getContext("2d");
+    const pixels=c.createImageData(64,64);
+    for(let y=0,i=0;y<64;y++) for(let x=0;x<64;x++,i+=4) {
+      const u=x-31.5, v=y-31.5, a=Math.atan2(v,u);
+      const r=Math.hypot(u,v)/(20+2.6*Math.sin(3*a+variant)+1.8*Math.sin(7*a-variant)+Math.sin(13*a));
+      const shade=Math.max(0,1-r*1.1);
+      const crest=Math.max(0,1-Math.abs(r-.8)*2.15)*(.69+.28*Math.sin(a*2+variant));
+      const light=crest/(crest+shade+.001);
+      pixels.data[i]=46+190*light;
+      pixels.data[i+1]=63+183*light;
+      pixels.data[i+2]=68+182*light;
+      pixels.data[i+3]=220*shade+136*crest;
+    }
+    c.putImageData(pixels,0,0);
+    c.strokeStyle="#544e3e9c";
+    c.lineWidth=1.8;
+    for(let i=0;i<7;i++) {
+      const a=i*2.4+variant, r=6+i*1.3;
+      c.beginPath();
+      c.moveTo(32,32);
+      c.lineTo(32+r*Math.cos(a),32+r*Math.sin(a));
+      c.stroke();
+    }
+    return tile;
+  }
   const crowns = Array.from({ length: 12 }, (_, variant) => {
     const tile = document.createElement("canvas");
     tile.width = tile.height = 144;
@@ -37,7 +67,24 @@ window.portGroves = function portGroves(world, random, surface, place) {
         }
       }
     }
-    return tile;
+    if (!world.villa) return { tile };
+    // Reuse each crown's branch positions without consuming the placement RNG.
+    const winter = document.createElement("canvas");
+    winter.width = winter.height = tile.width;
+    const frost = winter.getContext("2d");
+    frost.drawImage(tile, 0, 0);
+    frost.scale(3, 3);
+    frost.translate(24, 24);
+    for (const {x, y, size} of clumps) {
+      for (let i = 0; i < 15; i++) {
+        const a = i * 2.4 + variant, r = size * i / 20;
+        frost.fillStyle = i < 6 ? "#e2eef5" : i % 2 ? "#a3becb" : "#77979d";
+        frost.beginPath();
+        frost.ellipse(x + r * Math.cos(a) - 1, y + r * Math.sin(a) - 1, 1.9, 1.1, a, 0, Math.PI * 2);
+        frost.fill();
+      }
+    }
+    return { tile, winter, well:snowWell(variant) };
   });
   const trees = [];
   for (const b of world.brush) {
@@ -64,21 +111,26 @@ window.portGroves = function portGroves(world, random, surface, place) {
       const a = phase + i * 2.4 + random() * .6, r = i ? 12 + random() * 12 : 2;
       trees.push({ i, x: cx + Math.cos(a) * r, y: cy + Math.sin(a) * r,
         size: i ? 23 + random() * 20 : 45, angle: random() * 6.28,
-        tile: crowns[Math.floor(random() * crowns.length)] });
+        crown: crowns[Math.floor(random() * crowns.length)] });
     }
   }
-  return (c, cx, cy, player, w, h, settings) => {
+  return (c, cx, cy, player, w, h, settings, roots=false) => {
+    const margin = roots ? 45*settings.treeScale/100 : 40;
     for (const tree of trees) {
       const x = tree.x - cx, y = tree.y - cy;
-      if (tree.i >= settings.treeDensity || x < -40 || x > w + 40 || y < -40 || y > h + 40) continue;
+      if (tree.i >= settings.treeDensity || x < -margin || x > w + margin || y < -margin || y > h + margin) continue;
       const size = tree.size * settings.treeScale / 100;
+      if (roots) {
+        c.drawImage(tree.crown.well,x-size*.72,y-size*.62,size*1.46,size*1.46);
+        continue;
+      }
       const edge = (Math.hypot(tree.x - player.x, tree.y - player.y) - size * .45) / 12;
       const alpha = settings.treeAlpha / 100;
       c.save();
       c.globalAlpha = alpha + (1 - alpha) * Math.min(1, Math.max(0, edge));
       c.translate(x, y);
       c.rotate(tree.angle);
-      c.drawImage(tree.tile, -size / 2, -size / 2, size, size);
+      c.drawImage(world.snow ? tree.crown.winter : tree.crown.tile, -size / 2, -size / 2, size, size);
       c.restore();
     }
   };

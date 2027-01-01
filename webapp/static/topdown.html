@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Top-down Tactical Shooter</title>
+    <title>Out of Map</title>
     <link rel="stylesheet" href="/static/style.css?v=2" />
     <style>
       .container {
@@ -101,12 +101,12 @@
         font-size: 13px;
       }
       .preview { --port-ratio: 1.333333; --play-height: max(260px, calc(100dvh - 108px)); }
-      .preview .container { margin-top: 14px; max-width: calc(var(--play-height) * var(--port-ratio) + 344px); }
+      .preview .container { margin-top: 14px; max-width: calc(var(--play-height) * var(--port-ratio) + var(--rail) + 44px); }
       .preview .topbar { align-items: center; }
       .preview .topbar h1 { font-size: 20px; }
       .preview .sub { font-size: 12px; }
       .preview .actions { margin: 0; }
-      .preview .layout { grid-template-columns: minmax(0, 1fr) 300px; }
+      .preview .layout { grid-template-columns: minmax(0, 1fr) var(--rail); }
       .preview .game-card { padding: 0; min-width: 0; }
       .preview .game-wrap { padding: 0; border: 0; position: relative; }
       #port-map { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain;
@@ -121,19 +121,7 @@
       #port-debug .portrait-row button { margin: 0; flex: 1; }
       #port-debug .portrait-row output { margin-left: auto; color: #91efd1; }
       #port-debug .portrait-hint { color: #9bb8ca; font-size: 12px; margin: 8px 0 15px; }
-      #port-coordinates { text-align:center; font: bold 13px monospace; color:#91ecd5; white-space:pre; margin-top:8px; }
-      .preview .panel { grid-template-rows:auto 1fr; }
-      .preview .panel .card { padding:10px; min-height:0; }
-      .preview .panel .card + .card { display:flex; flex-direction:column; }
-      .preview .status { display:flex; flex-direction:column; min-height:0; }
-      .preview #status-ui { flex:none; }
-      .preview #status-lines { color:#9adaca; font: bold 12px monospace; letter-spacing:2px; }
-      .preview #objective-lines { overflow:auto; min-height:94px; font: 13px/1.55 sans-serif; white-space:pre-wrap; color:#d6dfec; scrollbar-width:thin; }
-      .preview #objective-lines div { border-top:1px solid #ffffff17; padding:6px 2px; }
-      .preview #objective-lines strong { display:block; font: bold 12px/1.7 monospace; }
-      .preview .panel { height:var(--play-height); max-height: var(--play-height); overflow: auto; }
       .preview [hidden] { display: none !important; }
-      .preview #minimap { max-width: min(100%, 27vh); display: block; margin: auto; }
       .preview #port-size { font: 12px monospace; color: #92edcf; }
       #debug-toggle[aria-expanded=true] { background: #213c54; color: #91efd1; }
       #port-debug { height: var(--play-height); display: flex; flex-direction: column; padding: 0; overflow: hidden;
@@ -169,6 +157,42 @@
         .preview .game-card { width: min(100%, calc(var(--play-height) * var(--port-ratio))); justify-self: center; }
         .preview #port-debug { height: 60vh; }
       }
+      .planning .panel { display:none }
+      .planning #debug-toggle { pointer-events:none; opacity:.42 }
+      .planning #squad-subtitles { display:none }
+      .planning #game { visibility:hidden }
+      #orders-map { position:absolute; inset:0; width:100%; height:100%; cursor:crosshair; touch-action:none }
+      #orders-side { display:flex; flex-direction:column; gap:12px; padding:16px; color:#dfecfc;
+        background:#0e192b; max-height:var(--play-height); overflow:auto; font-size:13px; user-select:none }
+      #orders-side strong { color:#86f0d4; font-size:17px; letter-spacing:1px }
+      #orders-side header, #orders-side footer { display:flex; align-items:center; justify-content:space-between; gap:6px }
+      #orders-side small { font:12px monospace; color:#98afca }
+      #orders-side .group { display:grid; gap:6px; grid-template-columns:repeat(3,1fr) }
+      #orders-side button { display:block; margin:0; padding:9px 4px; cursor:pointer; color:#cddbef;
+        background:#172740; border:1px solid #31435b; border-radius:7px; font:600 13px system-ui }
+      #orders-side button:disabled { opacity:.45; cursor:default }
+      #orders-side button:hover:not(:disabled) { border-color:#abc6ea }
+      #orders-side button.active { color:var(--unit,#84f5d3); border-color:currentColor; background:#19353f }
+      #orders-side .unit { text-align:left; padding:10px 12px; width:100% }
+      #orders-side .unit b { color:var(--unit); margin-right:8px }
+      #orders-side .unit span { float:right }
+      #orders-side .unit div { margin-top:6px; font-weight:400; color:#bbd1e2 }
+      #orders-side .caption { color:#90aaca; border-top:1px solid #2c4159; padding-top:12px }
+      #orders-side output { display:block; color:#a6eadf; min-height:39px; line-height:1.5 }
+      #orders-side .keys { line-height:1.8; color:#a6bad2; font-size:12px }
+      #orders-side footer { margin-top:auto }
+      #orders-side footer button { flex:1; padding:11px 3px }
+      #orders-side [data-do=execute] { background:#83e9cc; color:#052529; flex:2 }
+      #orders-side [data-mode="retreat"] { grid-column:1/-1; color:#ffc680; background:#392a21; border-color:#875632 }
+      #orders-side [data-mode="retreat"].active { background:#ffb55c; color:#251708 }
+      #orders-side .wide { width:100% }
+      #orders-side .casualty { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; padding:7px;
+        color:#ffaba2; border:1px solid #854044; border-radius:6px; background:#351e28; gap:4px }
+      #orders-side .casualty button { color:#aff6d5; padding:6px }
+      #orders-side .med-row { display:flex; justify-content:space-between; align-items:center;
+        padding:4px 8px; background:#112632; font-size:12px; color:#a7e5ce }
+      #orders-side .med-row button { color:#89ebbe; padding:4px 9px; font-size:12px }
+      #orders-side .stack { display:grid; gap:6px }
     </style>
   </head>
   <body>
@@ -176,7 +200,7 @@
       <header class="topbar">
         <div class="topbar-left">
           <div class="topbar-title">
-            <h1>Top-down Tactical Shooter</h1>
+            <h1>Out of Map</h1>
             <span class="badge">480×270 → scale 3 · top-down · stealth + sound</span>
           </div>
           <div class="sub">
@@ -193,6 +217,7 @@
           <section class="card game-card">
             <div class="game-wrap" id="game-wrap">
               <canvas id="game" width="1440" height="810"></canvas>
+              <div id="squad-subtitles"></div>
             </div>
           </section>
 
@@ -211,6 +236,7 @@
                   <input id="opt-player-noise" type="checkbox" checked />
                   玩家发声使用同心圆提示
                 </label>
+                <canvas hidden id="team-status" width="560" height="116" aria-label="小队状态"></canvas>
                 <div id="status-lines" class="mono">Loading...</div>
                 <div id="objective-lines" class="mono muted"></div>
               </div>
@@ -235,42 +261,113 @@
 
     <script>
       const preview = location.pathname.replace(/\/$/, "") === "/topdown-v2";
-      const choice = new URLSearchParams(location.search).get("map");
+      const route = location.search;
+      const query = new URLSearchParams(route);
+      // History traversal can reuse the document after a deployment pushState.
+      if (preview) window.addEventListener("popstate", () => {
+        if (location.search !== route) location.reload();
+      });
+      const choice = query.get("map");
       const selecting = preview && !["port", "villa"].includes(choice);
-      if (preview) {
+      const preparing = selecting && ["port", "villa"].includes(query.get("prepare"));
+      if (preparing) {
+        window.operationMap = query.get("prepare");
+        document.body.className = "preparing";
+        document.querySelector("main").hidden = true;
+        document.head.insertAdjacentHTML("beforeend", '<link rel="stylesheet" href="/static/topdown-preparation.css?v=1">');
+      } else if (preview) {
         window.operationMap = choice;
         if (selecting) document.querySelector("main").hidden = true;
         else {
-          document.querySelector("h1").textContent = choice === "villa" ? "02　山区别墅" : "01　工业港口";
+          document.querySelector("h1").textContent = choice === "villa" ? "02　Injection · 山区别墅" : "01　Garbage Collection · 工业港口";
           document.querySelector(".topbar-right").insertAdjacentHTML("afterbegin",
             '<a class="btn" href="/topdown-v2">选择地图</a>');
         }
-        document.querySelector("#minimap + .help").outerHTML = '<div id="port-coordinates"></div>';
+        document.head.insertAdjacentHTML("beforeend", '<link rel="stylesheet" href="/static/topdown-hud.css?v=3">');
+        document.querySelector("#minimap + .help").outerHTML = `
+          <div id="district-name" hidden></div>
+          <div class="map-tools">
+            <span id="port-coordinates"></span>
+            <button id="mark-point" type="button" aria-pressed="false"><kbd>M</kbd> 标记</button>
+          </div>
+          <div id="bearing" hidden></div>`;
         document.querySelector("#opt-player-noise").parentElement.remove();
-        document.querySelector(".panel .panel-title").textContent = "战术地图";
+        document.querySelector(".panel .panel-title").remove();
         document.querySelector(".panel .card + .card .panel-title").textContent = "作战状态";
-        document.querySelector("#status-lines").textContent = "无线电通讯  /  RADIO";
-        document.querySelector("#objective-lines").setAttribute("role", "log");
+        document.querySelector("#status-ui").width = 560;
+        if (!selecting) document.querySelector("#game-wrap").insertAdjacentHTML("beforeend", `
+          <nav id="result-actions" aria-label="结算操作" hidden>
+            <button type="button" id="retry">立即重试 <small>ENTER</small></button>
+            <button type="button" id="adjust-kit">调整装备</button>
+            <a href="/topdown-v2">任务选择</a>
+          </nav>`);
+        document.querySelector(".panel").insertAdjacentHTML("beforeend", `
+          <section class="card squad-card">
+            <div class="panel-title">小队状态
+              <button type="button" id="radio-open" aria-haspopup="dialog" aria-controls="radio-log">
+                <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+                  <path d="M3 2Q-1 7 3 12M5.5 4Q3 7 5.5 10M13 2Q17 7 13 12M10.5 4Q13 7 10.5 10M8 7V15"/>
+                  <circle cx="8" cy="7" r="1" fill="currentColor"/>
+                </svg>通讯 <kbd>L</kbd>
+              </button>
+            </div>
+          </section>`);
+        document.querySelector(".squad-card").append(document.querySelector("#team-status"));
+        document.querySelector("#status-lines").hidden = true;
+        document.querySelector("#squad-subtitles").setAttribute("aria-live","polite");
+        document.body.insertAdjacentHTML("beforeend", `
+          <dialog id="radio-log" aria-labelledby="radio-title">
+            <header><strong id="radio-title">通讯记录</strong><span>RADIO LOG</span>
+              <button id="radio-close" type="button" aria-label="关闭通讯记录">×</button>
+            </header>
+            <nav id="radio-filters" aria-label="通讯频道">
+              <button data-group="all">全部</button><button data-group="command">指挥部</button>
+              <button data-group="team">小队</button><button data-group="intel">情报</button>
+              <button data-group="alert">警报</button>
+            </nav>
+            <footer>滚轮浏览<span>L / ESC　关闭</span></footer>
+          </dialog>`);
+        const history = document.querySelector("#objective-lines");
+        history.setAttribute("aria-label","消息列表");
+        history.tabIndex = 0;
+        document.querySelector("#radio-log footer").before(history);
         document.querySelector("#controls > div:last-child").innerHTML =
           "<kbd>E</kbd> 呼叫直升机 / 拾取文件 / 按提示持续交互 · 门禁卡靠近自动拾取 · 击倒金星军官获取情报";
+        document.querySelector("#controls > div:nth-child(5)").innerHTML =
+          "<kbd>C</kbd> 切换潜行，潜行时查看战利品、滚轮切换目标 · <kbd>F</kbd> 正面踹击 / 侧后方放倒 / 背后无声偷袭";
+        document.querySelector("#controls > div:nth-child(3)").innerHTML = "<kbd>R</kbd> 换弹";
+        document.querySelector("#controls > div:nth-child(6)").textContent =
+          "踹击和放倒消耗 15 体力，共享 2 秒冷却。未警觉时可从背后偷袭。";
+        document.querySelector("#controls > div:nth-child(4)").innerHTML =
+          "<kbd>Shift</kbd> 冲刺 · <kbd>Space</kbd> 翻滚 · 冲刺中按 <kbd>Space</kbd> 滑铲，可腰射 · 共享冷却";
         document.querySelector("#controls > div:nth-child(2)").innerHTML =
-          "<kbd>LMB</kbd> 射击 · <kbd>RMB</kbd> <span id='aim-mode-help'>单击瞄准，再次单击取消</span>，双线收束后最精准 · 靠近配件自动安装，当局有效，握把仅用于冲锋枪";
+          "<kbd>LMB</kbd> 射击 · <kbd>RMB</kbd> <span id='aim-mode-help'>单击瞄准，再次单击取消</span>，双线间距表示当前散布 · 短按 E 换手持武器配件，长按 E 换主武器";
         document.querySelector("#controls").insertAdjacentHTML("afterbegin",
-          "<div><kbd>1</kbd> SMG · 按住连发（橙色补给）　<kbd>2</kbd> 手枪 · 单击（蓝色补给）　绿色补血，靠近自动拾取</div><div><kbd>3</kbd> 手榴弹 · <kbd>4</kbd> 烟雾弹 · 按住预览，松开投掷 · <kbd>5</kbd> 使用医疗包</div><div><kbd>E</kbd> 开补给箱 / 扫描情报终端 · 射击红色油桶可引爆</div><div>橙色双箭头 · 突击兵　蓝盾 · 重装兵　紫色准星 · 狙击兵，瞄准线亮起时注意躲避</div>");
+          "<div><kbd>Tab</kbd> 战术暂停 / 执行 · 1 / 2 选择队友 · 3 全选 · 左键下令 · 拖拽掩护 · 右键取消</div><div><kbd>1</kbd> 主武器 · 再按切换单发 / 连发· 单发更准，连续射击散布增大，停火后恢复　<kbd>2</kbd> 手枪 · 单击　靠近自动拾取兼容弹药和生命补给，同口径共享备弹</div><div><kbd>3</kbd> 投掷物 A · <kbd>4</kbd> 投掷物 B · 按住预览，松开投掷 · <kbd>5</kbd> 使用医疗包<br>高爆手雷和震撼弹可右键收回 · 高爆手雷可左键提前计时，计时后无法收回</div><div><kbd>E</kbd> 开补给箱 / 扫描情报终端 · 射击红色油桶可引爆</div><div>橙色双箭头 · 突击兵　蓝盾 · 重装兵　紫色准星 · 狙击兵，瞄准线亮起时注意躲避</div>");
         document.querySelector(".topbar-right").insertAdjacentHTML("afterbegin",
-          '<span id="port-size"></span><button class="btn" id="debug-toggle" type="button" aria-expanded="false" aria-controls="port-debug">调试参数  F2</button>');
-        document.title += " · V2";
+          '<button class="btn" id="orders-toggle" type="button">战术暂停 Tab</button><span id="port-size"></span><button class="btn" id="debug-toggle" type="button" aria-expanded="false" aria-controls="port-debug">调试参数  F2</button>');
+        if (!selecting) document.title += " · " + document.querySelector("h1").textContent;
         document.body.classList.add("preview");
         document.querySelector(".badge").textContent = "V2 · PixiJS · WebGL";
       }
       if (preview && choice === "villa") {
-        document.querySelector(".sub").textContent = "潜入庄园 · WASD 移动 · Shift 奔跑 · F2 全地图预览";
-        document.querySelectorAll("#controls > div:nth-child(3), #controls > div:nth-child(4)").forEach(row => row.remove());
+        document.querySelector(".sub").textContent = "伞降集结 · 刺杀 VIP · 机场、公路桥或雪橇坡口 · E 撤离 · F2 全地图预览";
+        document.querySelector("#controls > div:nth-child(4)").outerHTML =
+          "<div><kbd>6</kbd> 靠近公路桥或私人直升机，按住 4 秒安装 C4。首枚启动 5 分钟统一倒计时。长按 <kbd>G</kbd> 遥控引爆范围内的 C4，松开取消。</div><div><kbd>E</kbd> 救援队友 / 击毙 VIP 后在绿圈呼叫直升机，或在桥北蓝圈呼叫车辆。接应前需清场。两处均被毁后，在金色 S1 坡口按 E 展开雪橇。</div>";
         document.querySelector("#controls > div:last-child").remove();
       }
-      const scripts = preview ? ["vendor/pixi-7.4.3.min.js", "topdown-debug.js?v=46", "topdown-summit.js?v=2", "topdown-villa.js?v=2", "topdown-effects.js?v=1", "topdown-steps.js?v=3", "topdown-ambience.js?v=2", "topdown-voices.js?v=3", "topdown-hearing.js?v=3", "topdown-alert.js?v=4", "topdown-harbor.js?v=1", "topdown-sites.js?v=1", "topdown-districts.js?v=7", "topdown-patrol.js?v=2", "topdown-weather.js?v=3", "topdown-landscape.js?v=2", "topdown-v2.js?v=32", "topdown-tactics.js?v=6", "topdown-missions.js?v=1", "topdown-field.js?v=4", "topdown-airdrop.js?v=2", "topdown-props.js?v=4", "topdown-weapons.js?v=7", "topdown-extraction.js?v=9", "topdown-operator.js?v=12", "topdown-portrait.js?v=2", "topdown-soldier.js?v=8", "topdown-squad.js?v=1", "topdown-cover.js?v=3", "topdown-survival.js?v=1", "topdown-combat.js?v=6"] : [];
-      if (preview && choice === "villa") scripts.push("topdown-guards.js?v=1", "topdown-vip.js?v=1");
-      for (const file of [...scripts, selecting ? "topdown-select.js?v=2" : preview ? "topdown.js?v=66" : "topdown.js?v=12"]) {
+      if (preview && !preparing) document.querySelector("#controls").insertAdjacentHTML("afterbegin",
+        "<div><kbd>J</kbd> 展开 / 收起任务 · <kbd>L</kbd> 通讯记录 · <kbd>M</kbd> 暂停标记 · 左键选点或替换 · 右键清除标记 · Esc 取消</div>");
+      const scripts = preparing ? [
+        "topdown-weapon-catalog.js?v=3", "topdown-tactics.js?v=15", "topdown-debug.js?v=91",
+        "topdown-weapons.js?v=19", "topdown-equipment-art.js?v=1", "topdown-pointer.js?v=2",
+      ] : preview ? ["topdown-hud.js?v=2", "vendor/pixi-7.4.3.min.js", "topdown-weapon-catalog.js?v=3", "topdown-debug.js?v=91", "topdown-summit.js?v=5", "topdown-villa.js?v=21", "topdown-effects.js?v=4", "topdown-steps.js?v=4", "topdown-ambience.js?v=6", "topdown-voices.js?v=7", "topdown-hearing.js?v=5", "topdown-alert.js?v=10", "topdown-harbor.js?v=1", "topdown-sites.js?v=1", "topdown-districts.js?v=9", "topdown-patrol.js?v=2", "topdown-weather.js?v=9", "topdown-landscape.js?v=4", "topdown-v2.js?v=52", "topdown-tactics.js?v=15", "topdown-missions.js?v=3", "topdown-field.js?v=11", "topdown-dialogue.js?v=9", "topdown-transport.js?v=3", "topdown-airdrop.js?v=3", "topdown-props.js?v=8", "topdown-equipment-art.js?v=1", "topdown-weapons.js?v=19", "topdown-extraction.js?v=21", "topdown-operator.js?v=14", "topdown-portrait.js?v=5", "topdown-soldier.js?v=19", "topdown-squad.js?v=1", "topdown-rescue.js?v=3", "topdown-retreat.js?v=2", "topdown-allies.js?v=17", "topdown-orders.js?v=7", "topdown-cover.js?v=7", "topdown-survival.js?v=5", "topdown-loot.js?v=3", "topdown-combat.js?v=12"] : [];
+      if (preparing || (preview && !selecting)) scripts.push("topdown-deployment.js?v=1");
+      if (!preparing && (selecting || (preview && choice === "villa"))) scripts.push("topdown-arrival.js?v=7");
+      if (preview && choice === "villa") scripts.push("topdown-sled.js?v=1", "topdown-wing.js?v=4", "topdown-airfield.js?v=12", "topdown-guards.js?v=9", "topdown-vip.js?v=14", "topdown-charges.js?v=8");
+      scripts.push(preparing ? "topdown-preparation.js?v=1" : selecting ? "topdown-select.js?v=7" :
+        preview ? "topdown.js?v=128" : "topdown.js?v=13");
+      for (const file of scripts) {
         const script = document.createElement("script");
         script.async = false;
         script.src = "/static/" + file;

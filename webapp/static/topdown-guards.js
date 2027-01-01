@@ -2,13 +2,13 @@
 
 window.villaGuards = (() => {
   const labels = { outer:"外围", wall:"围墙", front:"正门", side:"侧门", yard:"庭院", indoor:"室内", sniper:"狙击" };
-  const colors = { outer:"#a8ffbc", wall:"#fed680", front:"#ff916d", side:"#ff916d", yard:"#6cddff", indoor:"#f7c2ff", sniper:"#ff687b" };
+  const colors = { airfield:"#ffad63", reserve:"#ff755e", outer:"#a8ffbc", wall:"#fed680", front:"#ff916d", side:"#ff916d", yard:"#6cddff", indoor:"#f7c2ff", sniper:"#ff687b" };
   const point = (x,y) => ({x,y});
   const dist = (a,b) => Math.hypot(a.x-b.x,a.y-b.y);
   const inside = (p,b,r=0) => p.x>b.x-r && p.y>b.y-r && p.x<b.x+b.w+r && p.y<b.y+b.h+r;
 
   function requested(s) {
-    return s.villaGuards ? Object.keys(labels).reduce((n,k)=>n+s[k+"Count"],0) : 0;
+    return s.villaGuards ? Object.keys(labels).reduce((n,k)=>n+s[k+"Count"],s.airfieldCount??0) : 0;
   }
 
   function deploy(m,s,random,ray,player=m.playerSpawn) {
@@ -17,13 +17,25 @@ window.villaGuards = (() => {
     const z=m.estate, l=z.x, r=l+z.w, t=z.y, b=t+z.h, x=(l+r)/2, y=(t+b)/2;
     const pick = list => list[Math.floor(random()*list.length)];
     const jitter = n => (random()*2-1)*n;
-    const clear = (a,p) => !m.covers.some(box => ray(a.x,a.y,p.x-a.x,p.y-a.y,box,1,7)!==null);
-    const safe = (a,p) => {
+    const clear = (a,p) => !(m.pass.gap && ray(a.x,a.y,p.x-a.x,p.y-a.y,m.pass.gap,1,7)!==null) &&
+      !m.covers.some(box => ray(a.x,a.y,p.x-a.x,p.y-a.y,box,1,7)!==null);
+    const [entry,wait,tail]=m.tailRoute.slice(-3);
+    const lane=[entry,point((entry.x+wait.x)/2,wait.y),wait,point((wait.x+tail.x)/2,wait.y),tail];
+    const reach=s.sight+Math.max(dist(wait,entry),dist(wait,tail));
+    // Keep unrelated patrol loops from permanently covering the service gap.
+    // Responders, investigating guards and combat sight use normal perception.
+    function overlooks(u,v) {
+      if(Math.hypot(u-wait.x,v-wait.y)>reach) return false;
+      return lane.some(q=>Math.hypot(u-q.x,v-q.y)<=s.sight &&
+        !m.covers.some(box=>!box.seeThrough && ray(u,v,q.x-u,q.y-v,box,1,0)!==null));
+    }
+    const safe = (a,p,airfield=false) => {
       if (!clear(a,p)) return false;
       const steps=Math.ceil(dist(a,p)/8)||1;
       for (let i=0;i<=steps;i++) {
         const u=a.x+(p.x-a.x)*i/steps, v=a.y+(p.y-a.y)*i/steps;
         if (m.summit.distance(u,v)<s.guardCliff || Math.hypot(u-m.playerSpawn.x,v-m.playerSpawn.y)<s.guardBuffer) return false;
+        if (!airfield && overlooks(u,v)) return false;
       }
       return true;
     };
@@ -37,13 +49,29 @@ window.villaGuards = (() => {
       if (dist(home,player)<=s.sight) angle=Math.atan2(home.y-player.y,home.x-player.x);
       guards.push({kind,home,angle,route,label:labels[kind]});
     }
+    // One outward post and two staggered passes across the north/south rim.
+    // Extra debug posts retain the same clearance and extraction affiliation.
+    const posts=[[68,0],[-36,-53],[-36,53],[0,-68],[0,68],[-68,0]];
+    for(let i=0;i<s.airfieldCount;i++) {
+      const [dx,dy]=posts[i], home=point(m.pickup.x+dx,m.pickup.y+dy);
+      if(!safe(home,home,true) || dist(home,player)<=36) continue;
+      const route=[home];
+      const end=point(m.pickup.x+36,home.y);
+      const mobile=(i===1 || i===2) && safe(home,end,true);
+      if(mobile) route.push(end);
+      const angle=mobile?Math.atan2(-dy,-9):Math.atan2(dy,dx);
+      guards.push({kind:"airfield",home,angle,route,label:mobile?(i===1?"北巡":"南巡"):"机场岗",
+        offset:mobile && i===2?1.4:0});
+    }
     // Fill constrained posts first, then distribute patrols across sectors.
     for (const kind of ["front","side"]) {
       const front=kind==="front";
       const gate=(a,d)=>front?point(x+a,b+d):point(r+d,y+60+a);
       for (let i=0;i<(front?s.frontCount:s.sideCount);i++) {
         const sign=i%2?1:-1;
-        const choices=[34,-38,-74,80,-112].flatMap(d=>[44,80,122,0].map(a=>gate(a*sign,d)));
+        // A nearby airfield can rule out one shoulder of the gate.
+        const choices=[sign,-sign].flatMap(side=>
+          [34,-38,-74,80,-112].flatMap(d=>[44,80,122,0].map(a=>gate(a*side,d))));
         const home=choices.find(p=>available(p)&&!m.buildings.some(h=>inside(p,h)));
         if (home) post(kind,home,(front?Math.PI/2:0)-sign*.42,
           [point(home.x+sign*s.postRadius,home.y),point(home.x,home.y+s.postRadius)]);
@@ -139,6 +167,11 @@ window.villaGuards = (() => {
     for(const g of m.gaps) portal(g,g.x===z.x);
     portal(point(z.x+z.w/2,z.y+z.h),false);
     portal(point(z.x+z.w,z.y+z.h/2+60),true);
+    // The coarse forest grid can miss the lane between the guardrails.
+    for (const d of [-74,74]) add(m.pass.x,m.pass.y+d);
+    corners(m.helicopter,14);
+    for(const b of m.padCovers) corners(b,9);
+    for(const p of m.tailRoute.slice(-3)) add(p.x,p.y);
     for(const b of m.buildings) {
       corners(b,13);
       nodes.push(...b.waypoints);
@@ -151,9 +184,9 @@ window.villaGuards = (() => {
       if(!edges.has(p)) edges.set(p,nodes.filter(q=>q!==p&&dist(p,q)<330&&clear(p,q)));
       return edges.get(p);
     }
-    function investigationPath(e,goal) {
+    function investigationPath(e,goal,penalty) {
       if (e===goal) return [];
-      if (clear(e,goal)) return [goal];
+      if (clear(e,goal) && !penalty?.(e,goal)) return [goal];
       const queue=new Set([e]), cost=new Map([[e,0]]), prev=new Map();
       let closest=e;
       while(queue.size) {
@@ -164,11 +197,13 @@ window.villaGuards = (() => {
         }
         queue.delete(p);
         if (p===goal) {closest=p;break;}
-        if (clear(p,goal)) {prev.set(goal,p);closest=goal;break;}
+        const direct=clear(p,goal);
+        if (direct && !penalty) {prev.set(goal,p);closest=goal;break;}
         if (dist(p,goal)<dist(closest,goal)) closest=p;
         const choices=p===e ? nodes.filter(q=>open(e.x,e.y,q,4.98)) : neighbors(p);
-        for (const q of choices) {
-          const next=cost.get(p)+dist(p,q);
+        // Under fire a clear straight line can be worse than a detour.
+        for (const q of direct ? [...choices,goal] : choices) {
+          const next=cost.get(p)+dist(p,q)+(penalty?penalty(p,q):0);
           if (next >= (cost.get(q)??Infinity)) continue;
           prev.set(q,p);cost.set(q,next);queue.add(q);
         }
@@ -183,14 +218,16 @@ window.villaGuards = (() => {
       const candidates=[];
       const busy=enemies.filter(e=>e.hp>0 && e.search);
       for (const e of enemies) {
-        if (e.hp<=0) continue;
+        if (e.hp<=0 || (e.duty.retake && dist(e,e.duty.route[0])>(e.duty.site?64:12))) continue;
         const cue=search.listen(e,sounds,s,e.state==="engage" || !!e.order);
+        // Fixed posts also hear gunfire, even when they stay at their station.
+        if (cue?.kind==="gun" || cue?.kind==="blast") e.combatT=3;
         if (cue) candidates.push({e,cue,range:dist(e,cue)});
       }
       candidates.sort((a,b)=>a.range-b.range);
       for (const {e,cue} of candidates) {
         const nearby=busy.filter(g=>dist(assigned.get(g)??g.search.origin,cue)<90);
-        if (e.duty.kind!=="sniper" && (nearby.includes(e) || nearby.length<s.guardResponders)) {
+        if (e.duty.kind!=="airfield" && e.duty.kind!=="sniper" && (nearby.includes(e) || nearby.length<s.guardResponders)) {
           assigned.set(e,cue);
           if (!e.search) busy.push(e);
         } else if (!e.search) {
@@ -198,6 +235,19 @@ window.villaGuards = (() => {
         }
       }
       return assigned;
+    }
+
+    // Dispatch nearby idle patrols to a reported position, never the current
+    // player position. Fixed posts and counterattack orders stay in place.
+    function reinforce(enemies,point,s,search) {
+      const nearby=enemies.filter(e=>e.hp>0 && dist(e,point)<=s.radioRange);
+      const busy=nearby.filter(e=>e.search || e.order).length;
+      const free=nearby.filter(e=>["outer","wall","yard"].includes(e.duty.kind) &&
+        !e.duty.retake && !e.order && !e.stagger && !e.dodge && e.state==="patrol" && !e.recognizing);
+      free.sort((a,b)=>dist(a,point)-dist(b,point));
+      for(const e of free.slice(0,Math.max(0,s.guardResponders-busy))) {
+        search.investigate(e,{...point,rank:3,kind:"radio"},0);
+      }
     }
 
     function tick(e,dt,s,level) {
@@ -219,17 +269,25 @@ window.villaGuards = (() => {
       }
       if (!d.wait) {
         d.elapsed=0;
-        d.facing=["front","side","sniper"].includes(d.kind)?d.angle:e.angle;
+        d.facing=d.retake || ["front","side","sniper","airfield"].includes(d.kind)?d.angle:e.angle;
         d.wait=s.guardMin+random()*(s.guardMax-s.guardMin);
+        if(d.kind==="airfield" && d.route.length>1) {
+          // Sweep the tail together, then turn to the approaches. Delay only
+          // the first south watch so the patrols do not drift apart each lap.
+          d.wait=d.index===0?2.6+d.offset:s.padWatch;
+          d.offset=0;
+          d.facing=d.index===0?d.angle:Math.sign(d.home.y-m.pickup.y)*.58;
+        }
       }
       d.elapsed+=dt*(1+level*.12);
-      e.angle=d.facing+Math.sin(d.elapsed*2*Math.PI/s.postCycle)*s.lookAngle*Math.PI/180;
+      const sweep=d.kind==="airfield" && d.route.length>1?Math.min(s.lookAngle,22):s.lookAngle;
+      e.angle=d.facing+Math.sin(d.elapsed*2*Math.PI/s.postCycle)*sweep*Math.PI/180;
       if (d.elapsed>=d.wait && d.route.length>1) {
         d.wait=0;d.index=(d.index+1)%d.route.length;d.path=null;
       }
       return e;
     }
-    return {tick,investigationPath,listen};
+    return {tick,investigationPath,listen,reinforce,clear,invalidate:()=>edges.clear()};
   }
 
   function draw(c,m,enemies,s) {
@@ -238,16 +296,20 @@ window.villaGuards = (() => {
     c.textAlign="center";
     c.font="bold 28px sans-serif";
     const markers=[];
-    for (const d of m.guards) {
+    const reserves=enemies?.filter(e=>e.duty.kind==="reserve").map(e=>e.duty) ?? [];
+    for (const d of [...m.guards,...reserves]) {
       const e=enemies?.find(g=>g.duty.home===d.home && g.hp>0);
-      const color=colors[d.kind];
-      if (s.guardRoutes && d.route.length>1) {
+      const retake=e?.duty.retake;
+      const color=retake?colors.reserve:colors[d.kind];
+      if (s.guardRoutes && (retake || d.route.length>1)) {
         c.strokeStyle=color;
         c.lineWidth=4;
         c.setLineDash([12,8]);
         c.beginPath();
-        for (const p of d.route) c.lineTo(p.x,p.y);
-        c.closePath();c.stroke();
+        const points=retake?[e,...(e.duty.path??e.duty.route)]:d.route;
+        for (const p of points) c.lineTo(p.x,p.y);
+        if (!retake) c.closePath();
+        c.stroke();
         c.setLineDash([]);
       }
       if (s.guardHomes) {
@@ -265,7 +327,8 @@ window.villaGuards = (() => {
       c.restore();
       const status=e?.state==="engage"?"交战":e?.order?"协同":e?.search?"搜索":
         e?.recognizing || e?.duty.watch?"警觉":e?.duty.wait || d.route.length===1?"观察":"巡逻";
-      const label=[s.guardJobs && d.label,s.guardStates && e && status].filter(Boolean).join("·");
+      const job=retake?(e.duty.site?"围攻 "+e.duty.wave:e.duty.wave?"反攻 "+e.duty.wave:"调查"):d.label;
+      const label=[s.guardJobs && job,s.guardStates && e && status].filter(Boolean).join("·");
       if (label) markers.push({x,y,label,color});
     }
     const placed=[];

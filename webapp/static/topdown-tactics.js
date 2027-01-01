@@ -1,14 +1,26 @@
 "use strict";
 
-window.createPortTactics = function createPortTactics(settings, player, maxHp, covers, width, height, raycast, clear, rays, brush = []) {
+window.portThrowables = Object.freeze({
+  frag: { name: "高爆手雷", color: "#ff945e" },
+  smoke: { name: "烟雾弹", color: "#9ad9ff" },
+  flash: { name: "震撼弹", color: "#ffed91" },
+});
+
+window.createPortTactics = function createPortTactics(settings, player, maxHp, covers, width, height, raycast, clear, rays, brush = [],
+    { teammates = () => [], onFlash } = {}) {
+  const items = window.portThrowables;
+  // The slot mapping is fixed for the round, even while F2 edits the next loadout.
+  const throws = [settings.throwA, settings.throwB];
   const slots = [
-    ["frag", "手榴弹", "#ff945e"],
-    ["smoke", "烟雾弹", "#9ad9ff"],
+    ...throws.map(kind => [kind, items[kind].name, items[kind].color]),
     ["med", "医疗包", "#6fe3b6"],
   ];
+  const stunned = new Set();
+  let flashLeft = 0, flashDuration = 0;
   const count = {};
   const flights = [], clouds = [], blasts = [];
   let held = null, treatment = 0, recovery = 0, revision = 0;
+  let live = null;
   let message = "", messageTime = 0;
   const bounds = [{ x: -5, y: 0, w: 5, h: height }, { x: width, y: 0, w: 5, h: height },
     { x: 0, y: -5, w: width, h: 5 }, { x: 0, y: height, w: width, h: 5 }];
@@ -21,13 +33,14 @@ window.createPortTactics = function createPortTactics(settings, player, maxHp, c
     if (treatment) treatment *= next.medTime / settings.medTime;
     if (settings.brushDepth !== next.brushDepth) revision++;
     settings = next;
+    if (held && !live && !count[held]) held = null;
     if (!count.med) treatment = 0;
   }
   configure(settings);
 
-  function notice(text) {
+  function notice(text, seconds = 1.25) {
     message = text;
-    messageTime = 1.25;
+    messageTime = seconds;
   }
 
   function begin(code) {
@@ -50,8 +63,8 @@ window.createPortTactics = function createPortTactics(settings, player, maxHp, c
   }
 
   // Preview and flight share the exact same swept path, including rebounds.
-  function path(aim) {
-    let x = player.x, y = player.y;
+  function path(aim, source = player) {
+    let x = source.x, y = source.y;
     let remaining = Math.min(settings.throwRange, Math.hypot(aim.dx, aim.dy));
     let dx = aim.x, dy = aim.y, travel = 0;
     const points = [{ x, y, travel }];
@@ -87,14 +100,60 @@ window.createPortTactics = function createPortTactics(settings, player, maxHp, c
     return points;
   }
 
-  function release(code, aim) {
-    if (!held || code !== (held === "frag" ? "Digit3" : "Digit4")) return false;
-    const points = path(aim);
+  function arm() {
+    if (held !== "frag" || live) return;
+    live = { duration: settings.fragFuse, left: settings.fragFuse };
+    count.frag--;
+  }
+
+  function cancel() {
+    if (!live) held = null;
+  }
+
+  function heldCode() {
+    return held ? "Digit" + (3 + throws.indexOf(held)) : null;
+  }
+
+  function trajectory(points) {
     const end = points.at(-1);
-    count[held]--;
-    const flight = 0.32 + end.travel / 560;
-    flights.push({ kind: held, points, ...end, flight, age: 0,
-      fuse: held === "frag" ? settings.fragFuse : 0 });
+    return { points, travel: end.travel, flight: 0.32 + end.travel / 560 };
+  }
+
+  // The first 110 ms are the throwing motion. Rebounds use cumulative path length.
+  function position(f, age) {
+    const t = Math.max(0, Math.min(1, (age - 0.11) / (f.flight - 0.11)));
+    const distance = t * f.travel;
+    const i = f.points.findIndex(pt => pt.travel >= distance);
+    const a = f.points[Math.max(0, i - 1)], b = f.points[i];
+    const u = (distance - a.travel) / (b.travel - a.travel || 1);
+    return { x: a.x + (b.x - a.x) * u, y: a.y + (b.y - a.y) * u, t, i };
+  }
+
+  function launch(kind, points, timer = null) {
+    const f = trajectory(points);
+    const fuse = timer?.left ?? 0;
+    // x/y are the actual blast point used by both teams, even for airbursts.
+    const { x, y } = position(f, fuse || f.flight);
+    flights.push({ ...f, kind, x, y, age: 0, fuse, duration: timer?.duration });
+  }
+
+  function throwSmoke(source, target, patient) {
+    const dx = target.x-source.x, dy = target.y-source.y;
+    const length = Math.hypot(dx,dy) || 1;
+    const points = path({dx,dy,x:dx/length,y:dy/length},source);
+    const end = points.at(-1);
+    if (Math.hypot(end.x-patient.x,end.y-patient.y) > settings.smokeRadius*.8 ||
+        !clear(end.x,end.y,patient.x,patient.y)) return false;
+    launch("smoke",points);
+    return true;
+  }
+
+  function release(code, aim) {
+    if (!held || code !== heldCode()) return false;
+    if (held === "frag") arm();
+    else count[held]--;
+    launch(held, path(aim), live);
+    live = null;
     recovery = 0.42;
     held = null;
     return true;
@@ -139,7 +198,37 @@ window.createPortTactics = function createPortTactics(settings, player, maxHp, c
     return smokeLimit(x, y, dx, dy, d) < d || smokeLimit(tx, ty, -dx, -dy, d) < d;
   }
 
-  function tick(dt, enemies, hurt, sound, ignite, onFrag) {
+  function flashbang(x, y, enemies, sound) {
+    const radius = settings.flashRadius;
+    const boundary = rays(x, y, 0, 2 * Math.PI, 96, radius);
+    blasts.push({ x, y, radius, boundary, age: 0, flash: true });
+    sound("blast", x, y, 1, 600);
+    onFlash?.(x, y);
+    function exposure(target) {
+      const d = Math.hypot(target.x - x, target.y - y);
+      if (target.hp <= 0 || d >= radius || !clear(x, y, target.x, target.y)) return 0;
+      return 1 - (d / radius) ** 2;
+    }
+    const duration = settings.flashPlayerTime * exposure(player);
+    if (duration > flashLeft) {
+      flashLeft = duration;
+      flashDuration = settings.flashPlayerTime;
+    }
+    for (const actor of [...enemies, ...teammates()]) {
+      const time = settings.flashAiTime * exposure(actor);
+      if (!time) continue;
+      actor.flashT = Math.max(actor.flashT || 0, time);
+      actor.shootT = 0;
+      stunned.add(actor);
+    }
+  }
+
+  function tick(dt, enemies, hurt, sound, ignite, onFrag, onBounce) {
+    flashLeft = Math.max(0, flashLeft - dt);
+    for (const actor of stunned) {
+      actor.flashT = Math.max(0, actor.flashT - dt);
+      if (!actor.flashT) stunned.delete(actor);
+    }
     messageTime -= dt;
     recovery = Math.max(0, recovery - dt);
     if (treatment > 0) {
@@ -167,30 +256,59 @@ window.createPortTactics = function createPortTactics(settings, player, maxHp, c
       if (old !== s.r) revision++;
       if (s.age >= s.life) clouds.splice(i, 1);
     }
+    function detonate(x, y) {
+      onFrag?.(x, y);
+      blast(x, y, settings.fragRadius, settings.fragDamage, enemies, hurt, sound, true);
+      ignite?.(x, y, settings.fragRadius);
+    }
+    if (live && (live.left -= dt) <= 1e-9) {
+      held = live = null;
+      detonate(player.x, player.y);
+    }
     for (let i = flights.length - 1; i >= 0; i--) {
       const f = flights[i];
+      const previous = f.age;
       f.age += dt;
-      if (f.age < f.flight + f.fuse) continue;
+      if (onBounce && f.kind === "frag" && f.points) {
+        // Contacts use the same clock as position(). An airburst cuts the path short.
+        for (let j = 1; j < f.points.length; j++) {
+          const point = f.points[j];
+          const contact = j === f.points.length - 1 ? f.flight :
+            .11 + (f.flight - .11) * point.travel / (f.travel || 1);
+          if (previous < contact && contact <= f.age && contact < f.fuse) onBounce(point.x, point.y);
+        }
+      }
+      if (f.age + 1e-9 < (f.fuse || f.flight)) continue;
       flights.splice(i, 1);
       const { x, y } = f;
+      if (f.kind === "flash") {
+        flashbang(x, y, enemies, sound);
+        continue;
+      }
       if (f.kind === "smoke") {
         const boundary = rays(x, y, 0, 2 * Math.PI, 96, settings.smokeRadius * 1.28);
         clouds.push({ x, y, boundary, age: 0, r: 0, radius: settings.smokeRadius, life: settings.smokeTime, density: 0 });
         continue;
       }
-      onFrag?.(x, y);
-      blast(x, y, settings.fragRadius, settings.fragDamage, enemies, hurt, sound, true);
-      ignite?.(x, y, settings.fragRadius);
+      detonate(x, y);
     }
   }
 
-  function damageWood(box, damage) {
+  function damageCover(box, damage) {
     if (box.destroyed || damage <= 0) return;
     box.hp = Math.max(0, box.hp - damage);
     revision++;
     if (box.hp) return;
     box.destroyed = true;
     covers.splice(covers.indexOf(box), 1);
+  }
+
+  function clearCover(box) {
+    const index = covers.indexOf(box);
+    if (index < 0) return;
+    covers.splice(index, 1);
+    box.cleared = true;
+    revision++;
   }
 
   function blast(x, y, radius, power, enemies, hurt, sound, frag = false) {
@@ -207,14 +325,14 @@ window.createPortTactics = function createPortTactics(settings, player, maxHp, c
     // Resolve shielding against the pre-blast layout before opening any gaps.
     const hits = [];
     for (const b of covers) {
-      if (b.kind !== "wood") continue;
+      if (b.kind !== "wood" && b.kind !== "helicopter") continue;
       const dx = Math.max(b.x, Math.min(x, b.x + b.w)) - x;
       const dy = Math.max(b.y, Math.min(y, b.y + b.h)) - y;
       const d = Math.hypot(dx, dy);
       if (d >= radius || (d && !clear(x, y, x + dx * 0.999, y + dy * 0.999))) continue;
       hits.push([b, Math.round(power * (1 - (d / radius) ** 2))]);
     }
-    for (const [box, damage] of hits) damageWood(box, damage);
+    for (const [box, damage] of hits) damageCover(box, damage);
   }
 
   function circle(c, x, y, r, fill, stroke) {
@@ -317,16 +435,11 @@ window.createPortTactics = function createPortTactics(settings, player, maxHp, c
     c.translate(-cx, -cy);
     for (const f of flights) {
       if (f.age < 0.11) continue;
-      const t = Math.min(1, (f.age - 0.11) / (f.flight - 0.11));
-      const distance = t * f.travel;
-      const i = f.points.findIndex(pt => pt.travel >= distance);
-      const a = f.points[Math.max(0, i - 1)], b = f.points[i];
-      const u = (distance - a.travel) / (b.travel - a.travel || 1);
-      const x = a.x + (b.x - a.x) * u, y = a.y + (b.y - a.y) * u;
+      const { x, y, t } = position(f, f.age);
       if (!visible(x, y)) continue;
       const z = 13 * Math.sin(t * Math.PI);
       circle(c, x, y, 2.3, "#08101999");
-      const sprite = window.portItemArt?.[f.kind];
+      const sprite = window.portItemArt?.[f.kind] ?? window.portEquipmentArt?.icons[f.kind];
       if (sprite) {
         c.save();
         c.translate(x, y - z);
@@ -339,13 +452,7 @@ window.createPortTactics = function createPortTactics(settings, player, maxHp, c
         c.restore();
       } else {
         circle(c, x, y - z, 2.2, "#243332", "#0a1016");
-        circle(c, x, y - z - 0.6, 1.2, f.kind === "smoke" ? "#9ad9ff" : "#ff9866");
-      }
-      if (t === 1 && f.fuse) {
-        c.beginPath();
-        c.arc(x, y, 4.6, -Math.PI / 2, 2 * Math.PI * (1 - (f.age - f.flight) / f.fuse) - Math.PI / 2);
-        c.strokeStyle = "#ff724d";
-        c.stroke();
+        circle(c, x, y - z - 0.6, 1.2, items[f.kind].color);
       }
     }
     for (const b of blasts) {
@@ -359,6 +466,15 @@ window.createPortTactics = function createPortTactics(settings, player, maxHp, c
       const t = b.age / 0.58;
       const r = b.radius * (1 - (1 - t) ** 6);
       const glow = c.createRadialGradient(b.x, b.y, 0, b.x, b.y, Math.max(1, r));
+      if (b.flash) {
+        glow.addColorStop(0, "#ffffff");
+        glow.addColorStop(.45, "#fffbd3d0");
+        glow.addColorStop(1, "#d8f5ff00");
+        c.globalAlpha = (1 - t) ** 3;
+        circle(c, b.x, b.y, r, glow, "#fffbd3");
+        c.restore();
+        continue;
+      }
       glow.addColorStop(0, "#fffbd5");
       glow.addColorStop(0.34, "#ffac41db");
       glow.addColorStop(1, "#fc522000");
@@ -375,7 +491,27 @@ window.createPortTactics = function createPortTactics(settings, player, maxHp, c
     c.restore();
   }
 
-  function drawHud(c, cx, cy, height, aim) {
+  function countdown(c, x, y, left, duration) {
+    const color = left > 2 ? "#80efb3" : left > 1 ? "#ffd56a" :
+      Math.floor(left * 8) % 2 ? "#ff5656" : "#ffb1a4";
+    c.save();
+    c.translate(x, y);
+    c.fillStyle = "#07131fee";
+    c.fillRect(-16, -7, 32, 14);
+    c.lineWidth = 1.5;
+    circle(c, -9, 0, 4, null, "#536173");
+    c.beginPath();
+    c.arc(-9, 0, 4, -Math.PI / 2, 2 * Math.PI * left / duration - Math.PI / 2);
+    c.strokeStyle = c.fillStyle = color;
+    c.stroke();
+    c.font = "bold 8px monospace";
+    c.textAlign = "center";
+    c.textBaseline = "middle";
+    c.fillText((Math.ceil(left * 10 - 1e-9) / 10).toFixed(1), 5, 0);
+    c.restore();
+  }
+
+  function drawHud(c, cx, cy, height, aim, width) {
     c.save();
     c.translate(-cx, -cy);
     for (const s of clouds) {
@@ -396,21 +532,25 @@ window.createPortTactics = function createPortTactics(settings, player, maxHp, c
       c.restore();
     }
     for (const f of flights) {
-      if (!f.fuse || f.age < f.flight) continue;
-      c.fillStyle = "#171419ed";
-      c.fillRect(f.x - 10, f.y - 20, 20, 10);
-      c.font = "bold 7px monospace";
-      c.textAlign = "center";
-      c.fillStyle = "#ffab80";
-      c.fillText((Math.ceil(10 * (f.flight + f.fuse - f.age)) / 10).toFixed(1), f.x, f.y - 12);
+      if (!f.fuse) continue;
+      const { x, y, t } = position(f, f.age);
+      countdown(c, x, y - 14 - 13 * Math.sin(t * Math.PI), f.fuse - f.age, f.duration);
     }
     if (held) {
       const points = path(aim);
+      if (held === "frag") {
+        const f = trajectory(points);
+        const left = live?.left ?? settings.fragFuse;
+        if (left < f.flight) {
+          const end = position(f, left);
+          points.splice(Math.max(1, end.i), points.length, end);
+        }
+      }
       const end = points.at(-1);
-      const radius = held === "frag" ? settings.fragRadius : settings.smokeRadius;
-      const risk = held === "frag" && Math.hypot(end.x - player.x, end.y - player.y) < radius &&
+      const radius = settings[held + "Radius"];
+      const risk = held !== "smoke" && Math.hypot(end.x - player.x, end.y - player.y) < radius &&
         clear(end.x, end.y, player.x, player.y);
-      const color = risk ? "#ff5248" : held === "frag" ? slots[0][2] : slots[1][2];
+      const color = risk ? "#ff5248" : items[held].color;
       c.lineWidth = 0.9;
       circle(c, end.x, end.y, radius, color + "16", color + "c0");
       c.setLineDash([3, 2]);
@@ -426,8 +566,9 @@ window.createPortTactics = function createPortTactics(settings, player, maxHp, c
         c.fillStyle = color;
         c.textAlign = "center";
         c.font = "bold 8px sans-serif";
-        c.fillText("当心自伤", player.x, player.y + 20);
+        c.fillText(held === "flash" ? "当心致盲" : "当心自伤", player.x, player.y + 20);
       }
+      if (live) countdown(c, player.x, player.y - 36, live.left, live.duration);
     }
     c.restore();
     c.save();
@@ -435,19 +576,7 @@ window.createPortTactics = function createPortTactics(settings, player, maxHp, c
     c.textBaseline = "middle";
     c.textAlign = "left";
     const top = height - 20;
-    slots.forEach(([kind, label, color], i) => {
-      const x = 6 + i * 53;
-      c.globalAlpha = count[kind] ? 1 : 0.52;
-      c.fillStyle = "#07131fe6";
-      c.fillRect(x, top, 51, 15);
-      c.fillStyle = color;
-      c.fillRect(x, top, 51, held === kind || (kind === "med" && treatment) ? 2 : 0.6);
-      c.fillText(String(i + 3), x + 3, top + 8);
-      c.fillStyle = "#f1f4fa";
-      c.fillText(label, x + 11, top + 8);
-      c.fillText("×" + count[kind], x + 38, top + 8);
-    });
-    c.globalAlpha = 1;
+    c.translate(width-116,10);
     if (treatment || messageTime > 0) {
       c.fillStyle = "#07131fee";
       c.fillRect(6, top - 16, 104, 14);
@@ -458,9 +587,66 @@ window.createPortTactics = function createPortTactics(settings, player, maxHp, c
     c.restore();
   }
 
-  return { tick, blast, damageWood, notice, begin, release, interrupt, configure, blocked, smokeLimit, drawWorld, drawHud,
-    count, flights, clouds, shake, cancel() { held = null; },
+  function drawEquipment(c, charges, y) {
+    const items = charges ? [...slots, ["c4", "C4", "#ffd077"]] : slots;
+    const step = 264 / items.length;
+    c.save();
+    c.textBaseline = "middle";
+    items.forEach(([kind, label, color], i) => {
+      const active = held === kind || (kind === "med" && treatment) || (kind === "c4" && charges.installing);
+      c.save();
+      c.translate(8 + i*step, y);
+      c.globalAlpha = count[kind] || active ? 1 : .43;
+      c.fillStyle = active ? color+"30" : "#142524";
+      c.fillRect(0,0,step-3,37);
+      c.strokeStyle = active ? color : "#354946";
+      c.lineWidth = active ? 2 : 1;
+      c.strokeRect(.5,.5,step-4,36);
+      c.fillStyle = color;
+      c.font = "bold 11px monospace";
+      c.fillText(String(i+3),5,9);
+      c.fillText("×"+count[kind],step-24,28);
+      c.font = "10px sans-serif";
+      c.fillStyle = "#d8e5e4";
+      c.fillText(label,5,28);
+      c.translate(Math.round(step/2)-2,11);
+      c.fillStyle = color;
+      if (kind === "med") {
+        c.fillRect(-2,-7,4,14); c.fillRect(-7,-2,14,4);
+      } else if (kind === "frag") {
+        c.fillRect(-5,-3,10,9); c.fillRect(-3,-5,6,13);
+        c.fillRect(-3,-8,8,2); c.fillRect(5,-6,2,5);
+        c.fillStyle = "#152525";
+        c.fillRect(-5,1,10,1); c.fillRect(0,-4,1,11);
+      } else if (kind === "flash") {
+        for (let j = 0; j < 8; j++) {
+          c.fillRect(-1,-8,2,5);
+          c.rotate(Math.PI / 4);
+        }
+        circle(c,0,0,2,color);
+      } else if (kind === "smoke") {
+        c.fillRect(-4,-4,8,12); c.fillRect(-2,-7,5,2); c.fillRect(3,-8,3,1);
+        c.fillStyle = "#152525";
+        c.fillRect(-4,0,8,3);
+      } else {
+        c.fillRect(-9,-5,18,12); c.fillRect(-6,-8,2,3); c.fillRect(4,-8,2,3);
+        c.fillStyle = "#152525";
+        c.fillRect(-6,-3,12,6);
+        c.fillStyle = color;
+        c.fillRect(-4,-1,5,2); c.fillRect(2,-1,2,2);
+      }
+      c.restore();
+    });
+    c.restore();
+  }
+
+  return { drawEquipment, tick, throwSmoke, blast, damageWood:damageCover, clearCover, notice, begin, release, interrupt, configure, blocked, smokeLimit, drawWorld, drawHud,
+    count, flights, clouds, shake, arm, cancel,
+    get heldCode() { return heldCode(); },
+    get flashLevel() { return flashLeft > 0 ? flashLeft / flashDuration : 0; },
+    get armed() { return !!live; },
     get held() { return held; }, get healing() { return treatment > 0; },
+    get healProgress() { return 1 - treatment / settings.medTime; },
     get busy() { return !!held || treatment > 0 || recovery > 0; },
     get revision() { return revision; } };
 };

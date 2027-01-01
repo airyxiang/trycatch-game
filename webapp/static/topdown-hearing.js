@@ -127,7 +127,7 @@ window.createPortHearing = function createPortHearing(settings, player, state, v
 };
 
 // Soldiers receive discrete sound events, never a live reference to the player.
-window.createPortSearch = function createPortSearch(plan, clear, open) {
+window.createPortSearch = function createPortSearch(plan, clear, open, stepHearing) {
   const distance = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
   const processed = new WeakMap();
   const priority = { gun: 4, blast: 4, enemy_gun: 2, enemy_spot: 2, foot: 1 };
@@ -141,10 +141,11 @@ window.createPortSearch = function createPortSearch(plan, clear, open) {
       consumed.add(sound);
       if (confirmed || sound.srcId === e.id || sound.kind === "enemy_foot" || sound.kind === "knife_silent") continue;
       const step = sound.kind === "foot";
-      const range = Math.min(settings.hearing, step ? Math.min(sound.radius ?? Infinity, settings[sound.gait]) : sound.radius);
+      let range = Math.min(settings.hearing, step ? Math.min(sound.radius ?? Infinity, settings[sound.gait]) : sound.radius);
       const volume = step ? 1 : sound.volume;
       const d = distance(e, sound);
       if (!range || d > range) continue;
+      if (step && stepHearing) range = stepHearing(e, sound, range);
       const reach = clear(e, sound) ? range : range * (1 - settings.soundBlock / 100);
       if (!reach || d > reach) continue;
       const strength = volume * (1 - d / reach);
@@ -206,6 +207,8 @@ window.createPortSearch = function createPortSearch(plan, clear, open) {
   function advance(e, dt, settings, extra) {
     const s = e.search;
     s.elapsed += dt;
+    // A glimpse warrants a short look, not a full pursuit and sweep.
+    const glimpse = s.origin.kind === "glimpse";
     if (s.phase === "listen") {
       turn(e, Math.atan2(s.origin.y - e.y, s.origin.x - e.x), dt);
       if (s.elapsed < settings.listenTime) return e;
@@ -215,17 +218,17 @@ window.createPortSearch = function createPortSearch(plan, clear, open) {
     if (s.phase === "approach" || s.phase === "sweep") {
       if (!s.path) s.path = plan.investigationPath(e, s.origin);
       while (s.path.length && distance(e, s.path[0]) <= 2) s.path.shift();
-      if (s.path.length && s.elapsed < settings.travelLimit) return s.path[0];
+      if (s.path.length && s.elapsed < (glimpse ? Math.min(1.5, settings.travelLimit) : settings.travelLimit)) return s.path[0];
       inspect(e, s);
     }
     // Travel time never consumes the observation time at a stop.
-    const duration = settings.inspectTime + (s.checked ? 0 : extra);
+    const duration = glimpse ? 1 : settings.inspectTime + (s.checked ? 0 : extra);
     const phase = Math.min(1, s.elapsed / duration);
     turn(e, s.facing + Math.sin(phase * 2 * Math.PI) * settings.searchArc * Math.PI / 180, dt);
     if (phase < 1) return e;
 
     const count = s.lost ? settings.lostStops : settings.soundStops;
-    if (s.checked < count) {
+    if (!glimpse && s.checked < count) {
       const offset = e.tacticSide * (s.checked + 1) * 2.4;
       for (let i = 0; i < 12; i++) {
         const a = offset + i * Math.PI / 6;

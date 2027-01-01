@@ -105,7 +105,7 @@ window.createPortRoles = function createPortRoles(random) {
 // Recognition is local to each soldier. Only confirmed contact reaches the
 // alarm and firing systems. Return the part of this frame left for aiming.
 window.portDetection = {
-  update(e, player, settings, dt, visible, distance, eccentricity) {
+  update(e, player, settings, dt, visible, distance, eccentricity, visibility = 1) {
     e.recognizing = false;
     if (!settings.gradualSight) {
       e.recognition = 0;
@@ -119,13 +119,16 @@ window.portDetection = {
     const duration = settings.detectNear + (settings.detectFar - settings.detectNear) * distance / settings.sight;
     const motion = player.rollT > 0 || (player.stepping && player.sprinting) ? settings.sprintGain :
       player.stepping ? 100 : settings.stillGain;
-    const rate = (player.sneaking && !player.rollT ? 0.6 : 1) * motion / 100 * (1 - (1 - settings.edgeGain / 100) * eccentricity ** 2) / duration;
-    const needed = (1 - prior) / rate;
+    const rate = (player.sneaking && !player.rollT ? settings.sneakGain / 100 : 1) * motion / 100 * (1 - (1 - settings.edgeGain / 100) * eccentricity ** 2) / duration;
+    // At arm's length even a motionless intruder is conspicuous.
+    const effective = window.operationMap !== "villa" && distance < 24 ?
+      Math.max(rate, 1 / (.25 + .95 * distance / 24)) : rate;
+    const needed = (1 - prior) / (effective * visibility);
     if (needed <= dt + 1e-9) {
       e.recognition = 1;
       return Math.max(0, dt - needed);
     }
-    e.recognition = prior + rate * dt;
+    e.recognition = prior + effective * visibility * dt;
     e.recognizing = true;
     const observing = e.recognition >= settings.observeAt / 100;
     const delta = Math.atan2(player.y - e.y, player.x - e.x) - e.angle;
@@ -174,10 +177,10 @@ window.createPortSight = function createPortSight(width, height, rays, clear, se
     return x >= pad && x <= width - pad && y >= pad && y <= height - pad;
   }
 
-  function ready(e, dt, eligible) {
+  function ready(e, dt, eligible, delay = readyTime) {
     if (e.profile?.role === "sniper") {
       // Aim during the end of the cooldown. Losing contact resets the whole warning.
-      const duration = e.hasFired ? sniperAim : Math.max(readyTime, sniperAim);
+      const duration = e.hasFired ? sniperAim : Math.max(delay, sniperAim);
       e.prepare = eligible && e.shootCd < duration ? (e.prepare || 0) + dt : 0;
       e.aimProgress = Math.min(1, e.prepare / duration);
       return e.prepare >= duration - 1e-9;
@@ -185,7 +188,7 @@ window.createPortSight = function createPortSight(width, height, rays, clear, se
     if (e.hasFired) return eligible;
     // Time outside the firing area never counts towards the first shot.
     e.prepare = eligible ? (e.prepare || 0) + dt : 0;
-    return eligible && e.prepare >= readyTime - 1e-9;
+    return eligible && e.prepare >= delay - 1e-9;
   }
 
   function reveal(e) {
@@ -244,8 +247,9 @@ window.createPortSight = function createPortSight(width, height, rays, clear, se
 
 // Keep the same HUD in WebGL and the V2 Canvas fallback.
 window.drawPortReticle = function drawPortReticle(ctx, player, camX, camY, scale, kit, raycast) {
-  if (player.sprinting || player.rollT > 0 || kit.switching) return;
+  if (player.sprinting || (player.rollT > 0 && !player.dodge?.slide) || kit.switching) return;
   const gun = kit.active;
+  const primary = gun.slot === "primary";
   const radius = player.aiming ? gun.aimed : gun.hip;
   const dx = Math.cos(player.angle), dy = Math.sin(player.angle);
   const beam = player.aiming || kit.laser;
@@ -254,17 +258,20 @@ window.drawPortReticle = function drawPortReticle(ctx, player, camX, camY, scale
   const endX = x + dx * reach, endY = y + dy * reach;
   ctx.save();
   ctx.lineCap = "round";
-  if (beam && reach > gun.muzzle) {
+  if ((beam || primary) && reach > gun.muzzle) {
     const converging = player.aiming && kit.focus < 1;
-    if (converging) {
-      const half = kit.spread() * Math.PI / 180;
+    // Keep the primary weapon cone visible after focus settles. Hip fire uses short edge marks.
+    if (converging || primary) {
+      const half = kit.spread(player.dodge?.slide) * Math.PI / 180;
       ctx.beginPath();
       for (const sign of [-1, 1]) {
         const angle = player.angle + sign * half;
         const ux = Math.cos(angle), uy = Math.sin(angle);
         const length = raycast(player.x, player.y, ux, uy, radius);
         if (length <= gun.muzzle) continue;
-        ctx.moveTo(x + dx * gun.muzzle, y + dy * gun.muzzle);
+        const start = player.aiming ? gun.muzzle : Math.max(gun.muzzle, length - 7);
+        if (primary) ctx.moveTo(x + ux * start, y + uy * start);
+        else ctx.moveTo(x + dx * start, y + dy * start);
         ctx.lineTo(x + ux * length, y + uy * length);
       }
       ctx.strokeStyle = "#08111c88";
@@ -274,7 +281,7 @@ window.drawPortReticle = function drawPortReticle(ctx, player, camX, camY, scale
       ctx.lineWidth = 0.65;
       ctx.stroke();
     }
-    if (kit.laser || !converging) {
+    if (kit.laser || (!primary && !converging)) {
       ctx.beginPath();
       ctx.moveTo(x + dx * gun.muzzle, y + dy * gun.muzzle);
       ctx.lineTo(endX, endY);
@@ -317,6 +324,55 @@ window.drawPortReticle = function drawPortReticle(ctx, player, camX, camY, scale
   ctx.restore();
 };
 
+// Terrain is independent of aim. Sample both sides of each padded corner
+// so a ray cannot bridge a wall and a distant opening.
+window.tracePortTerrain = function tracePortTerrain({ x, y }, covers, far, rays, raycastRect, tactics) {
+  const angles = [];
+  for (let i = 0; i < rays; i++) angles.push(i * 2 * Math.PI / rays - Math.PI);
+  const nearby = [];
+  const pad = 0.65;
+  for (const b of covers) {
+    if (b.seeThrough || b.destroyed) continue;
+    const left = b.x - pad - x, right = b.x + b.w + pad - x;
+    const top = b.y - pad - y, bottom = b.y + b.h + pad - y;
+    if (Math.hypot(Math.max(left, -right, 0), Math.max(top, -bottom, 0)) > far) continue;
+    nearby.push(b);
+    if (b.kind === "tank") {
+      const cx = b.x + b.w / 2 - x, cy = b.y + b.h / 2 - y;
+      const center = Math.atan2(cy, cx);
+      const arc = Math.asin(Math.min(1, (b.w / 2 + pad) / Math.hypot(cx, cy)));
+      for (const a of [center - arc, center + arc]) {
+        const edge = Math.atan2(Math.sin(a), Math.cos(a));
+        angles.push(edge - 0.00001, edge, edge + 0.00001);
+      }
+      continue;
+    }
+    for (const dx of [left, right]) {
+      for (const dy of [top, bottom]) {
+        const a = Math.atan2(dy, dx);
+        angles.push(a - 0.00001, a, a + 0.00001);
+      }
+    }
+  }
+  angles.sort((a, b) => a - b);
+  const points = [], hits = new Set();
+  for (const angle of angles) {
+    const dx = Math.cos(angle), dy = Math.sin(angle);
+    let distance = tactics ? tactics.smokeLimit(x, y, dx, dy, far) : far;
+    let hit = null;
+    for (const box of nearby) {
+      const t = raycastRect(x, y, dx, dy, box, distance, pad);
+      if (t !== null && t < distance) {
+        distance = t;
+        hit = box;
+      }
+    }
+    if (hit) hits.add(hit);
+    points.push({ x: x + dx * distance, y: y + dy * distance });
+  }
+  return { points, hits };
+};
+
 // The shared simulation owns all positions and visibility. No gameplay RNG here.
 window.createPortScene = function createPortScene(canvas, width, height, scale) {
   if (!window.PIXI || !PIXI.utils.isWebGLSupported()) {
@@ -334,7 +390,7 @@ window.createPortScene = function createPortScene(canvas, width, height, scale) 
   const yard = terrain.addChild(new PIXI.Container());
   const markings = terrain.addChild(new PIXI.Container());
   const tracks = terrain.addChild(new PIXI.Container());
-  let canopy;
+  let canopy, updateSnow;
   const debris = terrain.addChild(new PIXI.Container());
   let distress;
   const reliefs = [];
@@ -346,7 +402,7 @@ window.createPortScene = function createPortScene(canvas, width, height, scale) 
   const roofs = terrain.addChild(new PIXI.Container());
   const contacts = terrain.addChild(new PIXI.Graphics());
   const boxes = [];
-  let overlay;
+  let overlay, villaFloor;
 
   // Red = history, green = direct sight, blue = temporary gunfire exposure.
   const history = document.createElement("canvas");
@@ -355,6 +411,11 @@ window.createPortScene = function createPortScene(canvas, width, height, scale) 
   mask.width = width;
   mask.height = height;
   const field = mask.getContext("2d");
+  // Render-only weights at logical resolution. Never write into exploration history.
+  const materials = document.createElement("canvas");
+  materials.width = width;
+  materials.height = height;
+  const weights = materials.getContext("2d");
   let view, polygon, lastX, lastY, recorded, maskX, maskY;
 
   function resetFog() {
@@ -365,8 +426,6 @@ window.createPortScene = function createPortScene(canvas, width, height, scale) 
     for (const item of boxes) item.seen = false;
   }
 
-  // The full circle is independent of look direction. Sample both sides of
-  // each padded corner so a ray cannot bridge a wall and a distant opening.
   let smokeRevision;
   function updatePolygon({ x, y }, tactics) {
     if (polygon && lastX === x && lastY === y && smokeRevision === tactics?.revision) return;
@@ -375,56 +434,31 @@ window.createPortScene = function createPortScene(canvas, width, height, scale) 
     lastY = y;
     recorded = false;
     maskX = undefined;
-    const angles = [];
-    for (let i = 0; i < view.rays; i++) angles.push(i * 2 * Math.PI / view.rays - Math.PI);
-    const nearby = [];
-    const pad = 0.65;
+    const terrain = window.tracePortTerrain({ x, y }, view.covers, view.far, view.rays, view.raycastRect, tactics);
+    polygon = terrainPath(terrain.points);
     for (const item of boxes) {
-      item.hit = false;
+      item.hit = terrain.hits.has(item.box);
       const b = item.box;
       if (item.damage && b.hp < b.maxHp) {
         item.roof.texture = item.damage[b.destroyed ? 2 : b.hp <= b.maxHp / 2 ? 1 : 0];
         if (b.destroyed) for (const edge of item.roof.children) edge.visible = false;
       }
-      if (b.seeThrough || b.destroyed) continue;
-      const left = b.x - pad - x, right = b.x + b.w + pad - x;
-      const top = b.y - pad - y, bottom = b.y + b.h + pad - y;
-      if (Math.hypot(Math.max(left, -right, 0), Math.max(top, -bottom, 0)) > view.far) continue;
-      nearby.push(item);
-      if (b.kind === "tank") {
-        const cx = b.x + b.w / 2 - x, cy = b.y + b.h / 2 - y;
-        const center = Math.atan2(cy, cx);
-        const arc = Math.asin(Math.min(1, (b.w / 2 + pad) / Math.hypot(cx, cy)));
-        for (const a of [center - arc, center + arc]) {
-          const edge = Math.atan2(Math.sin(a), Math.cos(a));
-          angles.push(edge - 0.00001, edge, edge + 0.00001);
-        }
-        continue;
-      }
-      for (const dx of [left, right]) {
-        for (const dy of [top, bottom]) {
-          const a = Math.atan2(dy, dx);
-          angles.push(a - 0.00001, a, a + 0.00001);
-        }
-      }
     }
-    angles.sort((a, b) => a - b);
-    polygon = new Path2D();
-    for (const angle of angles) {
-      const dx = Math.cos(angle), dy = Math.sin(angle);
-      let distance = tactics ? tactics.smokeLimit(x, y, dx, dy, view.far) : view.far;
-      let hit = null;
-      for (const item of nearby) {
-        const t = view.raycastRect(x, y, dx, dy, item.box, distance, pad);
-        if (t !== null && t < distance) {
-          distance = t;
-          hit = item;
-        }
-      }
-      if (hit) hit.hit = true;
-      polygon.lineTo(x + dx * distance, y + dy * distance);
-    }
-    polygon.closePath();
+  }
+
+  function terrainPath(points) {
+    const path = new Path2D();
+    for (const p of points) path.lineTo(p.x, p.y);
+    path.closePath();
+    return path;
+  }
+
+  // Only write red history. Green sight, blue shot exposure and current hits belong to the player.
+  function recordSharedTerrain({ points, hits }) {
+    memory.fillStyle = "#f00";
+    memory.fill(terrainPath(points));
+    for (const item of boxes) if (hits.has(item.box)) item.seen = true;
+    maskX = undefined;
   }
 
   function recordExploration(player, tactics) {
@@ -458,9 +492,10 @@ window.createPortScene = function createPortScene(canvas, width, height, scale) 
     for (const item of boxes) {
       const { box: b, roof, shade, pool } = item;
       const x = b.x - camX, y = b.y - camY;
-      roof.visible = shade.visible = x < width + 5 && y < height + 5 &&
-        x + b.w + shadowX + 5 > 0 && y + b.h + shadowY + 5 > 0;
-      if (b.destroyed) shade.visible = false;
+      const margin = 5 + (b.overhang ?? 0);
+      roof.visible = !b.cleared && x < width + margin && y < height + margin &&
+        x + b.w + shadowX + margin > 0 && y + b.h + shadowY + margin > 0;
+      shade.visible = roof.visible && !b.destroyed && !b.overhang;
       if (pool) pool.visible = pool.y < camY + height && pool.y + 48 > camY &&
         pool.x < camX + width && pool.x + 96 > camX;
       if (!roof.visible || (!item.hit && !item.seen)) continue;
@@ -491,6 +526,32 @@ window.createPortScene = function createPortScene(canvas, width, height, scale) 
     light.uniforms.visibility.baseTexture.update();
   }
 
+  function updateMaterials(camX, camY, exposed, sight) {
+    weights.clearRect(0, 0, width, height);
+    weights.save();
+    weights.translate(-camX, -camY);
+    // Preserve hard edges when reducing ground detail in the fog.
+    weights.fillStyle = "#f00";
+    for (const { box, roof } of boxes) {
+      if (roof.visible && !box.destroyed) weights.fillRect(box.x, box.y, box.w, box.h);
+    }
+    for (const { room, sprite } of buildings) {
+      if (sprite.visible) weights.fillRect(room.x, room.y, room.w, room.h);
+    }
+    // Limit the lift to the visible torso, leaving markers and aim lines alone.
+    weights.clip(polygon);
+    weights.fillStyle = "#0f0";
+    for (const e of exposed) {
+      if (e.hp <= 0) continue;
+      weights.globalAlpha = view.directView(e.x, e.y) ? 1 : sight.exposure(e.x, e.y);
+      weights.beginPath();
+      weights.ellipse(e.x, e.y, 7.5, 9, e.angle, 0, Math.PI * 2);
+      weights.fill();
+    }
+    weights.restore();
+    light.uniforms.materialMap.baseTexture.update();
+  }
+
   // Warm light from the upper left, with cooler ambient fill in the aisles.
   // Sample noise in world space so that it stays put when the camera moves.
   const weather = window.createPortWeather();
@@ -500,6 +561,7 @@ window.createPortScene = function createPortScene(canvas, width, height, scale) 
     varying vec2 vTextureCoord;
     uniform sampler2D uSampler;
     uniform vec4 inputSize;
+    uniform vec4 inputClamp;
     uniform vec2 camera;
     uniform vec4 muzzleLight;
     uniform float landingLight;
@@ -512,10 +574,29 @@ window.createPortScene = function createPortScene(canvas, width, height, scale) 
     uniform vec2 fogOptions;
     uniform sampler2D visibility;
     uniform sampler2D actors;
+    uniform sampler2D materialMap;
     uniform sampler2D weatherMap;
+    uniform float snow;
     uniform vec4 climate;
 
-    float fogVisibility(vec2 p, out float known) {
+    float noise(vec2 p) {
+      vec3 v = fract(vec3(p.xyx) * vec3(.1031,.1030,.0973));
+      v += dot(v, v.yzx + 33.33);
+      return fract((v.x + v.y) * v.z);
+    }
+
+    // Smooth world-space variation stays fixed as the camera pans or the player turns.
+    float edgeNoise(vec2 world) {
+      vec2 grid = world / 32.;
+      vec2 cell = floor(grid);
+      vec2 t = smoothstep(vec2(0.), vec2(1.), fract(grid));
+      float a = mix(noise(cell), noise(cell + vec2(1., 0.)), t.x);
+      float b = mix(noise(cell + vec2(0., 1.)), noise(cell + vec2(1.)), t.x);
+      return mix(a, b, t.y) * 2. - 1.;
+    }
+
+    // Separate terrain lighting (x) from foreground visibility (y).
+    vec2 fogVisibility(vec2 p, out float known, out float unobstructed) {
       vec2 uv = p / viewport;
       vec2 pixel = 1.0 / viewport;
       vec3 center = texture2D(visibility, uv).rgb;
@@ -532,39 +613,62 @@ window.createPortScene = function createPortScene(canvas, width, height, scale) 
       }
       coverage /= 12.0;
       known = smoothstep(0.0, 1.0, coverage.r);
+      unobstructed = center.g * smoothstep(0.48, 1.0, coverage.g);
       vec2 delta = p - focus;
       float d = length(delta);
+      float ambient = .76 * (1. - smoothstep(32., 60., d)) * known;
       if (soft) {
         float facing = dot(delta, heading) / max(d, 0.0001);
         float sides = vision.z <= -1.0 ? 1.0 : smoothstep(vision.z, feather.y, facing);
         float forward = sides * smoothstep(0.0, feather.x, vision.x - d);
         float around = smoothstep(0.0, feather.z, vision.y - d);
         float direct = mix(forward, 1.0, around);
-        // Keep the transition inside the sight polygon, even at thin walls.
-        float clear = center.g * smoothstep(0.48, 1.0, coverage.g);
-        return max(direct, center.b) * clear;
+        // Only perturb the side and front gradients. Their endpoints stay fixed.
+        if (forward > 0. && forward < 1. && d > 32.) {
+          float variation = edgeNoise(p + camera) * smoothstep(32., 80., d);
+          forward += .48 * variation * forward * (1. - forward);
+        }
+        // Fill the remaining shade smoothly without brightening the far side of walls.
+        float terrain = mix(mix(forward, 1., around), 1., ambient);
+        return max(vec2(terrain, direct), vec2(center.b)) * unobstructed;
       }
       float edge = dot(delta, heading) - d * vision.z;
       float cone = (vision.z <= -1.0 ? 1.0 : smoothstep(0.0, 5.0, edge)) * smoothstep(0.0, 5.0, vision.x - d);
       float closeRange = smoothstep(0.0, 4.0, vision.y - d);
-      return max(max(closeRange, cone), coverage.b) * smoothstep(0.0, 1.0, coverage.g);
-    }
-
-    float noise(vec2 p) {
-      vec3 v = fract(vec3(p.xyx) * vec3(.1031,.1030,.0973));
-      v += dot(v, v.yzx + 33.33);
-      return fract((v.x + v.y) * v.z);
+      float clear = max(max(closeRange, cone), coverage.b) * smoothstep(0.0, 1.0, coverage.g);
+      return vec2(max(clear, ambient * unobstructed), clear);
     }
     ${summit ? summit.shader : ""}
     void main() {
       vec2 screen = vTextureCoord * inputSize.xy;
       vec2 world = screen + camera;
+      float known, unobstructed;
+      vec2 views = fogVisibility(screen, known, unobstructed);
+      float distanceToPlayer = distance(screen, focus);
+      if (landingLight > 0.) {
+        float pool = 1. - smoothstep(${summit ? "195., 320." : "48., 165."}, distanceToPlayer);
+        views = max(views, vec2(pool * landingLight));
+      }
+      if (fogOptions.x < .5) views = vec2(1.);
+      ${summit ? "views = mix(views,vec2(1.),roadPan);" : ""}
+      vec2 material = texture2D(materialMap, screen / viewport).rg;
+      float terrainView = views.x;
       vec3 base = texture2D(uSampler, vTextureCoord).rgb;
+      float soften = (1. - terrainView) * (1. - material.r) * known;
+      if (soften > .01) {
+        vec2 tap = inputSize.zw * .55;
+        vec2 lo = max(inputClamp.xy, vTextureCoord - tap);
+        vec2 hi = min(inputClamp.zw, vTextureCoord + tap);
+        vec3 nearby = .25 * (texture2D(uSampler, lo).rgb + texture2D(uSampler, hi).rgb
+          + texture2D(uSampler, vec2(lo.x, hi.y)).rgb + texture2D(uSampler, vec2(hi.x, lo.y)).rgb);
+        base = mix(base, nearby, .50 * soften);
+      }
       float sun = smoothstep(-.84, .98, sin(dot(world, vec2(.014, -.009)))
         + .33 * sin(dot(world, vec2(.031, -.023))));
-      float falloff = smoothstep(25., 305., distance(screen, focus));
+      float falloff = smoothstep(25., 305., distanceToPlayer);
       vec3 tint = mix(vec3(.64,.88,1.16), vec3(1.28,1.02,.78), sun);
-      float grain = (noise(floor(world * 2.)) - .5) * .056;
+      tint = mix(tint, mix(vec3(.88,.95,1.04), vec3(1.05,1.02,.96), sun), snow);
+      float grain = (noise(floor(world * 2.)) - .5) * mix(.010, .056, terrainView);
       vec3 color = base * tint * (1.11 - .33 * falloff) + grain;
       color += vec3(.008,.023,.043) * (1. - sun);
       vec4 fx = texture2D(weatherMap, screen / viewport);
@@ -579,14 +683,9 @@ window.createPortScene = function createPortScene(canvas, width, height, scale) 
       float dark = (1. - climate.x) * fx.a;
       color *= vec3(1.) - dark * vec3(1.14, .88, .56);
       color += bolt * vec3(.72, .87, 1.) * (.34 + color) * (fx.a - fx.b * .89);
-      color += fx.r * vec3(.63, .81, .98) * (1. + bolt);
-      float known;
-      float clearView = fogVisibility(screen, known);
-      if (landingLight > 0.) {
-        float pool = 1. - smoothstep(48., 165., distance(screen, focus));
-        clearView = max(clearView, pool * landingLight);
-      }
-      if (fogOptions.x < .5) clearView = 1.;
+      color += fx.r * vec3(.63, .81, .98) * (1. + bolt) * (1. - snow * front.a);
+      float enemyView = max(views.y, .68 * material.g * known * unobstructed);
+      float clearView = mix(terrainView, enemyView, front.a);
       float grey = dot(color, vec3(.2126, .7152, .0722));
       vec3 dim = fogOptions.y * mix(vec3(grey), color, .42);
       float flash = max(0., 1. - distance(screen, muzzleLight.xy) / max(1., muzzleLight.z));
@@ -596,7 +695,8 @@ window.createPortScene = function createPortScene(canvas, width, height, scale) 
       gl_FragColor = vec4(result, 1.);
     }`, {
     ...(summit ? summit.uniforms() : {}),
-    weatherMap: PIXI.Texture.from(weather.canvas), climate: new Float32Array(4),
+    materialMap: PIXI.Texture.from(materials),
+    weatherMap: PIXI.Texture.from(weather.canvas), climate: new Float32Array(4), snow: 0,
     feather: new Float32Array(4),
     landingLight: 0, fogOptions: new Float32Array([1, .30]), muzzleLight: new Float32Array(4), camera: new Float32Array(2), focus: new Float32Array(2), heading: new Float32Array(2),
     viewport: new Float32Array([width, height]), visibility: PIXI.Texture.from(mask),
@@ -911,10 +1011,10 @@ window.createPortScene = function createPortScene(canvas, width, height, scale) 
       ctx.fillRect(1, 1, w - 2, h - 2);
       for (let x = 5; x < w - 6; x += 5) {
         const rib = ctx.createLinearGradient(x, 0, x + 4, 0);
-        rib.addColorStop(0, "#ffedc64f");
+        rib.addColorStop(0, "#ffedc637");
         rib.addColorStop(0.24, "#ffe4aa1a");
         rib.addColorStop(0.6, "#19233332");
-        rib.addColorStop(0.8, "#0a14247a");
+        rib.addColorStop(0.8, "#0a142458");
         rib.addColorStop(1, "#17202828");
         ctx.fillStyle = rib;
         ctx.fillRect(x, 3, 4, h - 6);
@@ -1019,9 +1119,9 @@ window.createPortScene = function createPortScene(canvas, width, height, scale) 
       ctx.fillRect(0, h - depth, w, depth);
       ctx.fillStyle = "#0810209c";
       ctx.fillRect(w - depth * 0.7, 0, depth * 0.7, h);
-      stroke(ctx, "#ffefd46e", 0.65, 1, h - depth, w - depth, h - depth);
-      stroke(ctx, "#fff0ca98", 0.8, 0, 0.7, w - 1, 0.7);
-      stroke(ctx, "#fff0ca66", 0.7, 0.7, 0, 0.7, h - depth);
+      stroke(ctx, "#ffefd484", 0.75, 1, h - depth, w - depth, h - depth);
+      stroke(ctx, "#fff0cac4", 1, 0, 0.7, w - 1, 0.7);
+      stroke(ctx, "#fff0ca91", 0.85, 0.7, 0, 0.7, h - depth);
       if (height >= 0.7) {
         for (let x = 3; x < w - 2; x += 5) stroke(ctx, "#ffffff35", 0.7, x, h - depth, x, h - 0.7);
         for (let y = 3; y < h - depth; y += 5) stroke(ctx, "#ffffff29", 0.6, w - depth * 0.7, y, w, y);
@@ -1052,6 +1152,9 @@ window.createPortScene = function createPortScene(canvas, width, height, scale) 
       terrain.filterArea = renderer.screen;
       light.uniforms.viewport.set([w, h]);
       light.uniforms.visibility.baseTexture.resource.resize(w, h);
+      materials.width = w;
+      materials.height = h;
+      light.uniforms.materialMap.baseTexture.resource.resize(w, h);
       if (overlay) {
         overlay.texture.baseTexture.resource.resize(w * scale, h * scale);
         light.uniforms.actors.baseTexture.resource.resize(w * scale, h * scale);
@@ -1092,6 +1195,7 @@ window.createPortScene = function createPortScene(canvas, width, height, scale) 
     for (const texture of roundTextures) texture.destroy(true);
     roundTextures.clear();
     if (summit) {
+      light.uniforms.passRoad.set([world.pass.x,world.pass.y,world.pass.width/2]);
       light.uniforms.summitField = PIXI.Texture.from(summit.field(world.summit));
       roundTextures.add(light.uniforms.summitField);
     }
@@ -1099,10 +1203,28 @@ window.createPortScene = function createPortScene(canvas, width, height, scale) 
     history.width = mapWidth;
     history.height = mapHeight;
     light.uniforms.vision = new Float32Array([view.near, view.clear, Math.cos(view.halfFov)]);
+    // Bake the alternate surfaces only if the weather changes during this round.
+    const seasonal = [];
+    function villaSprite(w, h, paint, limit) {
+      const textures = [];
+      const sprite = new PIXI.Sprite();
+      seasonal.push(index => {
+        sprite.texture = textures[index] ??= surface(w, h, paint, limit);
+      });
+      return sprite;
+    }
+    let winter;
+    updateSnow = world.villa ? () => {
+      if (winter === world.snow) return;
+      winter = world.snow;
+      light.uniforms.snow = Number(winter);
+      for (const swap of seasonal) swap(Number(winter));
+    } : null;
     const floor = world.villa
-      ? new PIXI.Sprite(surface(mapWidth, mapHeight, c => window.villaArt.ground(c, world), 1))
+      ? villaSprite(mapWidth, mapHeight, c => window.villaArt.ground(c, world), 1)
       : new PIXI.TilingSprite(surface(384, 384, concrete), mapWidth, mapHeight);
     yard.addChild(floor);
+    villaFloor = world.villa ? floor : null;
     distress = yard.addChild(new PIXI.TilingSprite(surface(384, 384, wear), mapWidth, mapHeight));
     if (!world.villa) {
       roads(world);
@@ -1131,7 +1253,7 @@ window.createPortScene = function createPortScene(canvas, width, height, scale) 
       }
       for (const room of world.buildings) {
         place(yard, room, art.floor);
-        place(indoor, room, window.portDistrictArt.lights).blendMode = PIXI.BLEND_MODES.ADD;
+        place(indoor, room, art.lights).blendMode = PIXI.BLEND_MODES.ADD;
       }
       const bay = !world.villa && surface(134, 58, art.bay);
       for (const b of world.covers) {
@@ -1154,20 +1276,31 @@ window.createPortScene = function createPortScene(canvas, width, height, scale) 
       const variant = ((box.x * 17 + box.y * 7) >>> 2) % 4;
       const shape = [box.w, box.h].join("-");
       const container = box.kind === "container";
-      const key = [box.kind, box.palette, shape, container ? variant : 0].join("-");
+      const key = [box.kind, box.prop, box.palette, box.escape, box.tangent, shape, container ? variant : 0].join("-");
       const rotate = (container || box.roadblock) && box.h > box.w;
-      if (!textures.has(key)) {
+      const frosted = world.villa && ["stone", "planter", "booth", "toolCases", "snowBarrier", "drums", "serviceCart"].includes(box.kind);
+      // Aircraft blades overhang the solid hull. Only the hull blocks vision.
+      const pad = box.overhang ?? 0;
+      function coverTexture(face) {
+        return surface(face.w+2*pad, face.h+2*pad, ctx => {
+          ctx.translate(pad,pad);
+          art.cover(ctx,face);
+        });
+      }
+      if (!frosted && !textures.has(key)) {
         const face = rotate ? { ...box, w: box.h, h: box.w } : box;
         textures.set(key, container ? roofTexture(face, variant)
-          : surface(face.w, face.h, ctx => art.cover(ctx, face)));
+          : coverTexture(face));
       }
       const height = heights[box.kind] ?? 0.35;
       const silhouette = shape + "-" + height;
       if (!silhouettes.has(silhouette)) silhouettes.set(silhouette, shadowTexture(box.w, box.h, height, box.kind === "tank"));
-      const roof = roofs.addChild(new PIXI.Sprite(textures.get(key)));
-      roof.position.set(box.x + (rotate ? box.w : 0), box.y);
+      const roof = roofs.addChild(frosted
+        ? villaSprite(box.w, box.h, ctx => art.cover(ctx, box, world.snow))
+        : new PIXI.Sprite(textures.get(key)));
+      roof.position.set(box.x + (rotate ? box.w : 0) - pad, box.y - pad);
       if (rotate) roof.rotation = Math.PI / 2;
-      if (box.kind !== "fence" && box.kind !== "tank" && box.kind !== "forklift" && box.kind !== "lift") addRelief(roof, box, height, rotate);
+      if (!pad && box.kind !== "fence" && box.kind !== "tank" && box.kind !== "forklift" && box.kind !== "lift") addRelief(roof, box, height, rotate);
       const label = container ? roof.addChild(new PIXI.Sprite(stencil(index))) : null;
       label?.position.set(7, 4);
       const shade = shadows.addChild(new PIXI.Sprite(silhouettes.get(silhouette)));
@@ -1178,21 +1311,24 @@ window.createPortScene = function createPortScene(canvas, width, height, scale) 
         pool.blendMode = PIXI.BLEND_MODES.ADD;
         pool.position.set(box.x + box.w - (rotate ? 48 : 65), box.y + box.h);
       }
-      const damage = box.kind === "wood" && [3, 1, 0].map(hp => {
+      const damage = (box.kind === "wood" || box.kind === "helicopter") && [3, 1, 0].map(hp => {
         const stage = key + "-" + hp;
-        if (!textures.has(stage)) textures.set(stage, surface(box.w, box.h,
-          ctx => art.cover(ctx, { ...box, hp, maxHp: 4, destroyed: !hp })));
+        if (!textures.has(stage)) textures.set(stage, coverTexture({ ...box, hp, maxHp: 4, destroyed: !hp }));
         return textures.get(stage);
       });
       boxes.push({ box, roof, shade, pool, label, damage });
     }
     for (const room of world.buildings ?? []) {
-      const sprite = place(roofs, room, art.roof);
+      const sprite = world.villa
+        ? roofs.addChild(villaSprite(room.w, room.h, c => art.roof(c, room, world.snow)))
+        : place(roofs, room, art.roof);
+      if (world.villa) sprite.position.set(room.x, room.y);
       addRelief(sprite, room, 1.4, false);
       const walls = boxes.filter(({ box }) => box.kind === "wall" && box.x >= room.x &&
         box.y >= room.y && box.x < room.x + room.w && box.y < room.y + room.h);
       buildings.push({ room, sprite, walls });
     }
+    updateSnow?.();
   }
 
   function contact(actor) {
@@ -1202,10 +1338,12 @@ window.createPortScene = function createPortScene(canvas, width, height, scale) 
     contacts.beginFill(0x030711, 0.55).drawEllipse(actor.x, actor.y + 1, 6, 5).endFill();
   }
 
-  function render(buffer, hud, camX, camY, player, enemies, visible, boarded, flash, sight, arrival, tactics, time) {
+  function render(buffer, hud, camX, camY, player, enemies, visible, boarded, flash, sight, arrival, tactics, time, wake, roadPan=0) {
+    updateSnow?.();
     if (summit) summit.update(light.uniforms, harborSettings, time);
     updateHarbor?.(time, harborSettings, camX, camY, width);
-    light.uniforms.landingLight = arrival?.light ?? 0;
+    if (summit) light.uniforms.roadPan = roadPan;
+    light.uniforms.landingLight = arrival?.jumpLight ?? arrival?.light ?? 0;
     if (flash) light.uniforms.muzzleLight.set(flash);
     updateMask(player, camX, camY, sight, tactics);
     light.uniforms.heading.set([Math.cos(player.angle), Math.sin(player.angle)]);
@@ -1216,12 +1354,16 @@ window.createPortScene = function createPortScene(canvas, width, height, scale) 
     if (arrival?.walk > 0) contact({ x: player.x + arrival.x, y: player.y + arrival.y });
     else if (!arrival && !boarded && player.hp > 0) contact(player);
     const exposed = enemies.filter(e => visible(e.x, e.y));
+    if (light.uniforms.fogOptions[0]) updateMaterials(camX, camY, exposed, sight);
     for (const e of exposed) contact(e);
     if (!arrival && !boarded && player.hp > 0) exposed.push(player);
-    if (weather.draw(camX, camY, player, buildings, exposed, light.uniforms.climate)) {
+    if (weather.draw(camX, camY, player, buildings, exposed, light.uniforms.climate, wake)) {
       light.uniforms.weatherMap.baseTexture.update();
     }
-    // Keep the reticle and sound indicators above the fog.
+    uploadLayers(buffer,hud);
+    renderer.render(stage);
+  }
+  function uploadLayers(buffer,hud) {
     if (!overlay) {
       light.uniforms.actors = PIXI.Texture.from(buffer);
       overlay = stage.addChild(new PIXI.Sprite(PIXI.Texture.from(hud)));
@@ -1229,12 +1371,19 @@ window.createPortScene = function createPortScene(canvas, width, height, scale) 
     }
     light.uniforms.actors.baseTexture.update();
     overlay.texture.baseTexture.update();
-    renderer.render(stage);
   }
-  function drawTrees(ctx, x, y, player) {
-    canopy?.(ctx, x, y, player, width, height, harborSettings);
+  // Present only the film. The mission's visibility and exploration buffers
+  // must never see the camera at the VIP's position.
+  function presentArrival(buffer,hud) {
+    uploadLayers(buffer,hud);
+    renderer.render(overlay);
   }
-  return { weather, build, drawTrees, resetFog, recordExploration, render, configure };
+  function drawTrees(ctx, x, y, player, roots=false) {
+    canopy?.(ctx, x, y, player, width, height, harborSettings, roots);
+  }
+  return { weather, get wingClimate() { return summit && light.uniforms.climate; },
+    get villaFloor() { return villaFloor?.texture.baseTexture.resource.source; },
+    presentArrival, build, drawTrees, resetFog, recordExploration, recordSharedTerrain, render, configure };
 };
 
 // Only the reinforcement scheduler knows the live player position. Search orders

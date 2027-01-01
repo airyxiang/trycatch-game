@@ -279,6 +279,9 @@ window.createPortDistricts = function createPortDistricts(random, settings, harb
     if (b.w > b.h) blockedX.add(b.x + b.w / 2);
     else blockedY.add(b.y + b.h / 2);
   }
+  // The northeast arc cuts across the two outermost through aisles.
+  blockedX.add(xs[0]);
+  blockedY.add(ys.at(-1));
   for (const x of xs) for (const y of ys) {
     if (blockedX.has(x) || blockedY.has(y)) continue;
     const room = buildings.find(b => x === b.x + b.w / 2 && y === b.y + b.h / 2);
@@ -306,11 +309,16 @@ window.createPortDistricts = function createPortDistricts(random, settings, harb
     harbor = { shore, water, piers, ships, cranes };
   }
   const sites = window.portSites.plan(vacant, covers, settings, siteRandom);
-  // Leave both axes clear for the approach, patrols and boarding.
-  for (const side of [-1, 1]) {
-    const x = playerSpawn.x + side * 34 - 16;
-    cover("sandbags", x, playerSpawn.y - 56, 32, 16);
-    cover("barrier", x, playerSpawn.y + 54, 32, 16);
+  // Each arc is built from overlapping low blocks. Navigation, gunfire and
+  // cover selection all use the same footprint as the visible fortifications.
+  for (let quadrant = 0; quadrant < 4; quadrant++) {
+    for (let segment = -4; segment <= 4; segment++) {
+      const angle = (45 + quadrant * 90 + segment * 6) * Math.PI / 180;
+      const x = Math.round(playerSpawn.x + 98 * Math.cos(angle));
+      const y = Math.round(playerSpawn.y + 98 * Math.sin(angle));
+      covers.push({ kind: quadrant < 2 ? "barrier" : "sandbags", padArc: quadrant,
+        tangent: angle + Math.PI / 2, x: x - 7, y: y - 7, w: 14, h: 14 });
+    }
   }
   for (const b of covers) {
     b.low = ["sandbags", "barrier", "cargo", "gate"].includes(b.kind);
@@ -378,7 +386,7 @@ window.portDistrictArt = (() => {
   }
   const sectionNames = { desk: "办公室", dispatch: "调度室", meeting: "会议室", server: "机房",
     archive: "档案室", dock: "装卸区", stock: "货架区" };
-  function label(c, world, player, fps) {
+  function districtName(world, player) {
     const room = world.buildings.find(b => inside(player, b));
     const road = world.grounds.some(g => g.kind.startsWith("lane_") && inside(player, g));
     const zone = world.zones.find(z => inside(player, z));
@@ -388,18 +396,7 @@ window.portDistrictArt = (() => {
     const site = world.sites.find(s => inside(player, s));
     const name = site ? window.portSites.types[site.type].name : dock ? (player.y < world.harbor.shore ? "栈桥" : "北岸码头") : area ? room.id + " 号楼 · " + sectionNames[area.kind] : room ? names[room.type] + " · " + (room.type === "guard" ? "岗亭" : room.id + " 号楼")
       : home ? "停机坪" : road ? "主干道" : zone ? names[zone.type] : "港区外环";
-    c.save();
-    c.translate(6, fps ? 25 : 6);
-    c.fillStyle = "#081621df";
-    c.fillRect(0, 0, room ? 100 : 67, 15);
-    c.fillStyle = "#7dddc3";
-    c.fillRect(0, 0, 2, 15);
-    c.fillStyle = "#d5e6e8";
-    c.font = "bold 9px sans-serif";
-    c.textAlign = "left";
-    c.textBaseline = "middle";
-    c.fillText(name, 7, 8);
-    c.restore();
+    return "工业港口 · " + name;
   }
 
   function rect(c, color, x, y, w, h) {
@@ -488,6 +485,26 @@ window.portDistrictArt = (() => {
         rect(c, "#26353a", x, 0, 6, 10);
         rect(c, "#e5b350", x + 1, 1, 4, 4);
         rect(c, "#909da0", x + 1, 6, 4, 2);
+      }
+      c.restore();
+      return;
+    }
+    if (b.padArc !== undefined) {
+      const bag = kind === "sandbags";
+      rect(c, bag ? "#564f38" : "#444b50", 0, 0, w, h);
+      c.save();
+      c.translate(w / 2, h / 2);
+      c.rotate(b.tangent);
+      if (bag) {
+        for (const y of [-6, 0]) {
+          rect(c, "#a69a71", -5, y, 10, 5);
+          rect(c, "#d7c998", -4, y, 8, 1);
+          rect(c, "#746446", -4, y + 4, 8, 1);
+        }
+      } else {
+        rect(c, "#acb3ae", -6, -6, 12, 12);
+        rect(c, "#e0e5df", -6, -6, 12, 2);
+        stripes(c, -6, -3, 12, 6);
       }
       c.restore();
       return;
@@ -828,5 +845,5 @@ window.portDistrictArt = (() => {
     marker(home, "H", "#68efd6");
     c.restore();
   }
-  return { overview, cover, floor, lights, opacity, roof, pad, bay, label, open };
+  return { overview, cover, floor, lights, opacity, roof, pad, bay, districtName, open };
 })();
